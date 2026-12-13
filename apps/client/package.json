@@ -15,7 +15,8 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-router-dom": "^7.18.7",
-    "tailwindcss": "^4.3.5"
+    "tailwindcss": "^4.3.5",
+    "@clipper/editor-core": "*"
   },
   "devDependencies": {
     "@types/react": "^19.3.0",

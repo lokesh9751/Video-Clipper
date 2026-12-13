@@ -1,9 +1,24 @@
+# Dependencies & builds
 node_modules/
 dist/
+
+# Environment & logs
 .env
 .env.local
 *.log
+
+# OS files
 .DS_Store
 Thumbs.db
-AI_VIDEO_CLIPPER_CONTEXT.md
-docs/DESIGN_SYSTEM.md
+
+# Uploaded & local video files
+apps/api/uploads/*
+!apps/api/uploads/.gitkeep
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.avi
+
+# Markdown files
+*.md

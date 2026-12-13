@@ -11,6 +11,8 @@
     "build:client": "npm run build --workspace=apps/client",
     "lint:client": "npm run lint --workspace=apps/client",
     "test:core": "npm test --workspace=packages/editor-core",
-    "test:media": "npm test --workspace=packages/media-engine"
+    "test:media": "npm test --workspace=packages/media-engine",
+    "dev:worker": "npm run dev --workspace=apps/worker",
+    "dev:ai": "services\\ai-service\\.venv\\Scripts\\python.exe -m uvicorn app.main:app --app-dir services/ai-service --reload-dir services/ai-service --host 127.0.0.1 --port 8000 --reload"
   }
 }

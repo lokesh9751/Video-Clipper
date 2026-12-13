@@ -37,6 +37,19 @@ CREATE TABLE IF NOT EXISTS assets (
   uploaded_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS project_assets (
+  project_id VARCHAR(64) NOT NULL,
+  asset_id VARCHAR(64) NOT NULL,
+  added_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (project_id, asset_id),
+  CONSTRAINT fk_project_assets_project
+    FOREIGN KEY (project_id) REFERENCES projects(id)
+    ON DELETE CASCADE,
+  CONSTRAINT fk_project_assets_asset
+    FOREIGN KEY (asset_id) REFERENCES assets(asset_id)
+    ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS exports (
   id VARCHAR(64) PRIMARY KEY,
   project_id VARCHAR(64) NULL,
@@ -54,4 +67,16 @@ CREATE TABLE IF NOT EXISTS exports (
   CONSTRAINT fk_exports_project
     FOREIGN KEY (project_id) REFERENCES projects(id)
     ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS asset_transcripts (
+  asset_id VARCHAR(64) PRIMARY KEY,
+  language VARCHAR(16) NULL,
+  model_size VARCHAR(32) NOT NULL DEFAULT 'base',
+  segments_json JSON NOT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  CONSTRAINT fk_asset_transcripts_asset
+    FOREIGN KEY (asset_id) REFERENCES assets(asset_id)
+    ON DELETE CASCADE
 );

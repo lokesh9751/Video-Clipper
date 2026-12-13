@@ -25,3 +25,10 @@ apps/api/uploads/*
 
 apps/api/exports/*
 !apps/api/exports/.gitkeep
+
+# Python AI service
+services/ai-service/.venv/
+**/__pycache__/
+*.pyc
+
+apps/worker/.tmp-subs/

@@ -25,6 +25,15 @@ async function parseJsonResponse(res) {
   return payload;
 }
 
+export async function listProjectExports(projectId) {
+  if (!projectId) return [];
+  const res = await fetch(
+    `${API_BASE_URL}/exports?projectId=${encodeURIComponent(projectId)}`
+  );
+  const payload = await parseJsonResponse(res);
+  return Array.isArray(payload.exports) ? payload.exports : [];
+}
+
 export async function startExport(project, settings) {
   const res = await fetch(`${API_BASE_URL}/exports`, {
     method: 'POST',

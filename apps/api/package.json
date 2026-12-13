@@ -10,9 +10,11 @@
   "dependencies": {
     "@clipper/editor-core": "*",
     "@clipper/media-engine": "*",
+    "bullmq": "^6.7.14",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^5.1.0",
+    "ioredis": "^6.1.1",
     "multer": "^2.0.2",
     "mysql2": "^3.26.6"
   }

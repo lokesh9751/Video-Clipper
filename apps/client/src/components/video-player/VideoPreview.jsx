@@ -16,12 +16,14 @@ import {
 import { Button } from '@/components/common/Button';
 import { resolveMediaUrl } from '@/services/assetsApi';
 import { formatTimecode } from '@/utils/formatters';
+import { getActiveCaption } from '@/utils/captions';
 
 export function VideoPreview({
   project,
   fallbackAsset,
   timelineTime,
   isPlaying,
+  showCaptions = true,
   onTimeChange,
   onPlayStateChange,
 }) {
@@ -49,6 +51,10 @@ export function VideoPreview({
   const targetSourceTime = hasClips
     ? activeHit?.sourceTime ?? 0
     : Math.min(timelineTime, totalDuration);
+
+  const activeCaption = showCaptions
+    ? getActiveCaption(project.captions, timelineTime)
+    : null;
 
   // Clear playback error when source file changes
   useEffect(() => {
@@ -201,6 +207,15 @@ export function VideoPreview({
             }
             className="max-h-full max-w-full bg-black border border-border-subtle cursor-pointer"
           />
+        )}
+
+        {/* Live Subtitle Overlay (WEB-6) */}
+        {activeAsset && !playbackError && activeCaption && (
+          <div className="pointer-events-none absolute inset-x-8 bottom-6 flex justify-center z-10">
+            <div className="max-w-[85%] rounded-[4px] bg-black/80 px-3.5 py-1.5 text-center text-[15px] font-semibold leading-snug text-white shadow-lg border border-white/10">
+              {activeCaption.text}
+            </div>
+          </div>
         )}
       </div>
 

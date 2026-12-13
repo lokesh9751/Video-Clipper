@@ -28,11 +28,28 @@ export function validateVideoFile(file) {
   return null;
 }
 
-export function uploadVideoAsset(file, { onProgress } = {}) {
+export async function fetchAssets(projectId) {
+  if (!projectId) return [];
+  const res = await fetch(
+    `${API_BASE_URL}/assets?projectId=${encodeURIComponent(projectId)}`
+  );
+  if (!res.ok) {
+    throw new Error(`Failed to load media library (status ${res.status}).`);
+  }
+  const payload = await res.json();
+  return Array.isArray(payload.assets) ? payload.assets : [];
+}
+
+
+
+export function uploadVideoAsset(file, { projectId, onProgress } = {}) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     const formData = new FormData();
     formData.append('video', file);
+    if (projectId) {
+      formData.append('projectId', projectId);
+    }
 
     xhr.open('POST', `${API_BASE_URL}/assets/upload`);
 
@@ -72,13 +89,4 @@ export function uploadVideoAsset(file, { onProgress } = {}) {
 
     xhr.send(formData);
   });
-}
-
-export async function fetchAssets() {
-  const res = await fetch(`${API_BASE_URL}/assets`);
-  if (!res.ok) {
-    throw new Error(`Failed to load media library (status ${res.status}).`);
-  }
-  const payload = await res.json();
-  return Array.isArray(payload.assets) ? payload.assets : [];
 }

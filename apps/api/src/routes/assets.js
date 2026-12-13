@@ -92,49 +92,46 @@ async function saveAssetToDb(asset) {
   );
 }
 
-router.get('/', async (_req, res) => {
+async function linkAssetToProject(projectId, assetId) {
+  if (!projectId || !assetId) return;
+  const [projRows] = await pool.query('SELECT id FROM projects WHERE id = ?', [
+    projectId,
+  ]);
+  if (projRows.length === 0) return;
+
+  await pool.query(
+    `INSERT IGNORE INTO project_assets (project_id, asset_id) VALUES (?, ?)`,
+    [projectId, assetId]
+  );
+}
+
+// GET /api/v1/assets?projectId=...
+router.get('/', async (req, res) => {
+  const projectId = req.query.projectId ? String(req.query.projectId) : null;
+
   try {
-    // Sync any pre-existing files in uploads/ that predate MySQL
-    const entries = await fs.readdir(UPLOADS_DIR, { withFileTypes: true });
-    const [existingRows] = await pool.query('SELECT filename FROM assets');
-    const knownFilenames = new Set(existingRows.map((r) => r.filename));
-
-    for (const entry of entries) {
-      if (!entry.isFile()) continue;
-      if (!ALLOWED_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) continue;
-      if (knownFilenames.has(entry.name)) continue;
-
-      const fullPath = path.join(UPLOADS_DIR, entry.name);
-      try {
-        const [stat, metadata] = await Promise.all([
-          fs.stat(fullPath),
-          probeMedia(fullPath),
-        ]);
-        await saveAssetToDb({
-          assetId: path.parse(entry.name).name,
-          name: entry.name,
-          filename: entry.name,
-          mimeType: 'video/mp4',
-          url: `/uploads/${entry.name}`,
-          ...metadata,
-          sizeBytes: metadata.sizeBytes ?? stat.size,
-        });
-      } catch {
-        // Skip unreadable files
-      }
+    if (!projectId) {
+      return res.json({ assets: [] });
     }
 
     const [rows] = await pool.query(
-      'SELECT * FROM assets ORDER BY uploaded_at DESC'
+      `SELECT a.*
+       FROM assets a
+       JOIN project_assets pa ON pa.asset_id = a.asset_id
+       WHERE pa.project_id = ?
+       ORDER BY pa.added_at DESC, a.uploaded_at DESC`,
+      [projectId]
     );
+
     return res.json({ assets: rows.map(mapAssetRow) });
   } catch (err) {
     return res.status(500).json({
-      error: err.message || 'Failed to load media library.',
+      error: err.message || 'Failed to load project media library.',
     });
   }
 });
 
+// POST /api/v1/assets/upload
 router.post('/upload', (req, res) => {
   upload.single('video')(req, res, async (uploadErr) => {
     if (uploadErr) {
@@ -166,6 +163,9 @@ router.post('/upload', (req, res) => {
       };
 
       await saveAssetToDb(asset);
+      const projectId = req.body?.projectId ? String(req.body.projectId) : null;
+      await linkAssetToProject(projectId, assetId);
+
       return res.status(201).json({ asset });
     } catch (probeErr) {
       await fs.unlink(req.file.path).catch(() => {});

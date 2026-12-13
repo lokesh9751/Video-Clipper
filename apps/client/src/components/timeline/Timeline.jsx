@@ -42,6 +42,7 @@ export function Timeline({
   project,
   timelineTime,
   selectedClipId,
+  selectedCaptionId,
   activeTool,
   snapEnabled,
   zoom,
@@ -50,6 +51,7 @@ export function Timeline({
   onZoomChange,
   onSeek,
   onSelectClip,
+  onSelectCaption,
   onSplitAtTime,
   onTrimPreview,
   onTrimCommit,
@@ -59,9 +61,17 @@ export function Timeline({
   const lanesRef = useRef(null);
   const [trimState, setTrimState] = useState(null);
 
+  const captions = Array.isArray(project.captions) ? project.captions : [];
   const pxPerSec = (zoom / 100) * 24;
   const totalDuration = getTotalTimelineDuration(project.clips);
-  const visibleDuration = Math.max(30, Math.ceil(totalDuration + 15));
+  const maxCaptionEnd = captions.reduce(
+    (max, cap) => Math.max(max, Number(cap.end) || 0),
+    0
+  );
+  const visibleDuration = Math.max(
+    30,
+    Math.ceil(Math.max(totalDuration, maxCaptionEnd) + 15)
+  );
   const laneWidth = Math.max(800, Math.ceil(visibleDuration * pxPerSec));
 
   const tickStep = zoom >= 150 ? 2 : zoom >= 100 ? 5 : 10;
@@ -296,7 +306,10 @@ export function Timeline({
             {/* Playhead Needle (Racing Red) */}
             <div
               className="pointer-events-none absolute top-0 bottom-0 z-20 flex flex-col items-center"
-              style={{ left: `${timelineTime * pxPerSec}px`, transform: 'translateX(-50%)' }}
+              style={{
+                left: `${timelineTime * pxPerSec}px`,
+                transform: 'translateX(-50%)',
+              }}
               aria-hidden="true"
             >
               <div className="w-2.5 h-2.5 bg-accent rounded-b-[2px]" />
@@ -424,10 +437,42 @@ export function Timeline({
             </div>
 
             {/* C1 Captions Track (WEB-6) */}
-            <div className="h-7 border-b border-border-subtle flex items-center px-4">
-              <span className="text-[10px] font-mono text-text-muted">
-                Captions track (WEB-6)
-              </span>
+            <div className="h-7 border-b border-border-subtle relative flex items-center">
+              {captions.length === 0 ? (
+                <span className="px-4 text-[10px] font-mono text-text-muted">
+                  Captions track — open Captions panel to transcribe
+                </span>
+              ) : (
+                captions.map((cap) => {
+                  const leftPx = cap.start * pxPerSec;
+                  const widthPx = Math.max(
+                    22,
+                    (cap.end - cap.start) * pxPerSec
+                  );
+                  const isCapSelected = cap.id === selectedCaptionId;
+
+                  return (
+                    <button
+                      key={cap.id}
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelectCaption?.(cap.id);
+                        onSeek(cap.start);
+                      }}
+                      title={`${cap.text} (${cap.start}s – ${cap.end}s)`}
+                      style={{ left: `${leftPx}px`, width: `${widthPx}px` }}
+                      className={`absolute top-1 bottom-1 px-1.5 rounded-[3px] border text-left text-[10px] truncate transition-colors duration-75 cursor-pointer ${
+                        isCapSelected
+                          ? 'bg-track-caption border-accent ring-1 ring-accent text-text-primary z-10'
+                          : 'bg-track-caption border-track-caption-border text-text-secondary hover:border-border-strong hover:text-text-primary'
+                      }`}
+                    >
+                      {cap.text}
+                    </button>
+                  );
+                })
+              )}
             </div>
           </div>
         </div>

@@ -10,37 +10,56 @@ import projectsRouter from './routes/projects.js';
 import { checkDbAvailable, initDatabase } from './database/db.js';
 import { checkFfprobeAvailable } from './services/ffprobe.js';
 import { checkFfmpegAvailable } from './services/exportManager.js';
+import { checkRedisAvailable } from './services/exportQueue.js';
+import transcriptsRouter from './routes/transcripts.js';
+import { checkAiServiceAvailable } from './services/aiClient.js';
 
 const app = express();
 const PORT = Number(process.env.API_PORT || 4000);
 const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || 'http://localhost:5173';
 const UPLOADS_DIR = path.resolve(import.meta.dirname, '../uploads');
 
+const [ffprobe, ffmpeg, database, redis, aiService] = await Promise.all([
+  checkFfprobeAvailable(),
+  checkFfmpegAvailable(),
+  checkDbAvailable(),
+  checkRedisAvailable(),
+  checkAiServiceAvailable(),
+]);
+
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
 app.use(cors({ origin: CLIENT_ORIGIN }));
 app.use(express.json({ limit: '5mb' }));
 app.use('/uploads', express.static(UPLOADS_DIR));
+app.use('/api/v1/transcripts', transcriptsRouter);
 
 app.get('/api/v1/health', async (_req, res) => {
-  const [ffprobe, ffmpeg, database] = await Promise.all([
+  const [ffprobe, ffmpeg, database, redis, aiService] = await Promise.all([
     checkFfprobeAvailable(),
     checkFfmpegAvailable(),
     checkDbAvailable(),
+    checkRedisAvailable(),
+    checkAiServiceAvailable(),
   ]);
 
-  const allOk = ffprobe.available && ffmpeg.available && database.available;
+  const allOk =
+    ffprobe.available && ffmpeg.available && database.available && redis.available;
+
   res.json({
     status: allOk ? 'ok' : 'degraded',
     database,
+    redis,
     ffprobe,
     ffmpeg,
+    aiService,
   });
 });
 
 app.use('/api/v1/projects', projectsRouter);
 app.use('/api/v1/assets', assetsRouter);
 app.use('/api/v1/exports', exportsRouter);
+app.use('/api/v1/transcripts', transcriptsRouter);
 
 async function start() {
   try {

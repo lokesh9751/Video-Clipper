@@ -3,14 +3,33 @@ import fs from 'node:fs';
 import { validateProjectDocument } from '@clipper/editor-core';
 import {
   cancelExportJob,
+  enqueueExportJob,
   getExportJob,
-  serializeJob,
-  startExportJob,
-} from '../services/exportManager.js';
+  listProjectExports,
+} from '../services/exportQueue.js';
 
 const router = Router();
 
-router.post('/', (req, res) => {
+// GET /api/v1/exports?projectId=...
+router.get('/', async (req, res) => {
+  const { projectId } = req.query;
+  if (!projectId) {
+    return res
+      .status(400)
+      .json({ error: 'projectId query parameter is required.' });
+  }
+  try {
+    const exports = await listProjectExports(String(projectId));
+    return res.json({ exports });
+  } catch (err) {
+    return res
+      .status(500)
+      .json({ error: err.message || 'Failed to load exports.' });
+  }
+});
+
+// POST /api/v1/exports
+router.post('/', async (req, res) => {
   const { project, settings } = req.body || {};
   const validation = validateProjectDocument(project);
 
@@ -21,35 +40,54 @@ router.post('/', (req, res) => {
   }
 
   try {
-    const job = startExportJob({ project, exportSettings: settings });
+    const job = await enqueueExportJob({ project, exportSettings: settings });
     return res.status(202).json({ export: job });
   } catch (err) {
     return res.status(400).json({ error: err.message });
   }
 });
 
-router.get('/:id', (req, res) => {
-  const job = getExportJob(req.params.id);
-  if (!job) {
-    return res.status(404).json({ error: 'Export job not found.' });
+// GET /api/v1/exports/:id
+router.get('/:id', async (req, res) => {
+  try {
+    const job = await getExportJob(req.params.id);
+    if (!job) {
+      return res.status(404).json({ error: 'Export job not found.' });
+    }
+    return res.json({ export: job });
+  } catch (err) {
+    return res
+      .status(500)
+      .json({ error: err.message || 'Failed to read export status.' });
   }
-  return res.json({ export: serializeJob(job) });
 });
 
+// POST /api/v1/exports/:id/cancel
 router.post('/:id/cancel', async (req, res) => {
-  const job = await cancelExportJob(req.params.id);
-  if (!job) {
-    return res.status(404).json({ error: 'Export job not found.' });
+  try {
+    const job = await cancelExportJob(req.params.id);
+    if (!job) {
+      return res.status(404).json({ error: 'Export job not found.' });
+    }
+    return res.json({ export: job });
+  } catch (err) {
+    return res
+      .status(500)
+      .json({ error: err.message || 'Failed to cancel export.' });
   }
-  return res.json({ export: job });
 });
 
-router.get('/:id/download', (req, res) => {
-  const job = getExportJob(req.params.id);
-  if (!job || job.status !== 'completed' || !fs.existsSync(job.outputPath)) {
-    return res.status(404).json({ error: 'Export file is not available.' });
+// GET /api/v1/exports/:id/download
+router.get('/:id/download', async (req, res) => {
+  try {
+    const job = await getExportJob(req.params.id, { includeInternalPath: true });
+    if (!job || job.status !== 'completed' || !fs.existsSync(job.outputPath)) {
+      return res.status(404).json({ error: 'Export file is not available.' });
+    }
+    return res.download(job.outputPath, job.outputFilename);
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Download failed.' });
   }
-  return res.download(job.outputPath, job.outputFilename);
 });
 
 export default router;

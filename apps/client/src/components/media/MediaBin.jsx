@@ -22,6 +22,7 @@ export function MediaBin({
   onSelectAsset,
   onAssetAdded,
   onAddToTimeline,
+  projectId,
 }) {
   const inputRef = useRef(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -46,13 +47,17 @@ export function MediaBin({
 
     try {
       const asset = await uploadVideoAsset(file, {
+        projectId,
         onProgress: (percent) => {
           setUploadState((prev) => ({ ...prev, progress: percent }));
+          console.log(`Upload progress: ${percent}%`);
         },
       });
       onAssetAdded(asset);
-    } catch (err) {
-      setError(err.message || 'Video import failed.');
+      return asset;
+    } catch (error) {
+      setError(error.message || 'Video import failed.');
+      console.error("Failed to upload video asset:", error);
     } finally {
       setUploadState({ uploading: false, progress: 0, fileName: '' });
       if (inputRef.current) inputRef.current.value = '';
@@ -211,15 +216,15 @@ export function MediaBin({
                   />
                 </div>
 
-                <div className="flex items-center justify-between text-[10px] font-mono text-text-secondary">
-                  <span>
-                    {asset.width}&times;{asset.height}
-                    {asset.fps ? ` · ${asset.fps}fps` : ''}
-                  </span>
-                  <span className="tabular-timecode">
-                    {formatDuration(asset.duration)} · {formatFileSize(asset.sizeBytes)}
-                  </span>
-                </div>
+                <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-text-secondary">
+  <span className="whitespace-nowrap">
+    {asset.width}&times;{asset.height}
+    {asset.fps ? ` · ${Math.round(asset.fps)}fps` : ''}
+  </span>
+  <span className="tabular-timecode whitespace-nowrap text-text-muted">
+    {formatDuration(asset.duration)} · {formatFileSize(asset.sizeBytes)}
+  </span>
+</div>
 
                 <Button
                   variant="secondary"

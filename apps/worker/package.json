@@ -1,0 +1,17 @@
+{
+  "name": "worker",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch src/worker.js",
+    "start": "node src/worker.js"
+  },
+  "dependencies": {
+    "@clipper/media-engine": "*",
+    "bullmq": "^5.53.0",
+    "dotenv": "^16.4.7",
+    "ioredis": "^5.6.1",
+    "mysql2": "^3.14.1"
+  }
+}

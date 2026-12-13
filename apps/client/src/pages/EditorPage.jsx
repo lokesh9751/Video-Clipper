@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useParams } from 'react-router-dom';
 import {
+  AlertCircle,
   ArrowLeft,
   AudioLines,
   Captions,
+  Check,
   Download,
   Film,
+  Loader2,
   Redo2,
   Save,
   SlidersHorizontal,
@@ -32,11 +35,17 @@ import {
 import { Button } from '@/components/common/Button';
 import { Panel } from '@/components/common/Panel';
 import { MediaBin } from '@/components/media/MediaBin';
+import { CaptionsPanel } from '@/components/captions/CaptionsPanel';
 import { VideoPreview } from '@/components/video-player/VideoPreview';
 import { Timeline } from '@/components/timeline/Timeline';
 import { ClipInspector } from '@/components/clip-editor/ClipInspector';
 import { ExportModal } from '@/components/export/ExportModal';
 import { fetchAssets } from '@/services/assetsApi';
+import {
+  createProject,
+  getProject,
+  saveProject,
+} from '@/services/projectsApi';
 
 const RAIL_ITEMS = [
   { id: 'media', label: 'Media', icon: Film, phase: 'WEB-2' },
@@ -46,15 +55,25 @@ const RAIL_ITEMS = [
 ];
 
 export default function EditorPage() {
+  const { projectId } = useParams();
   const navigate = useNavigate();
 
-  // Shared project document wrapped in undo/redo history
   const [history, setHistory] = useState(() =>
-    createHistoryState(createProjectDocument({ title: 'Untitled Project' }))
+    createHistoryState(
+      createProjectDocument({
+        id: projectId || 'local-draft',
+        title: 'Untitled Project',
+      })
+    )
   );
   const project = history.present;
 
-  // Draft state while actively dragging trim handles (committed on pointerup)
+  const [isLoadingProject, setIsLoadingProject] = useState(true);
+  const [loadError, setLoadError] = useState(null);
+  const [isSaving, setIsSaving] = useState(false);
+  const [saveError, setSaveError] = useState(null);
+  const lastSavedJsonRef = useRef('');
+
   const [trimDraftProject, setTrimDraftProject] = useState(null);
   const activeProject = trimDraftProject || project;
   const trimDraftRef = useRef(null);
@@ -66,9 +85,107 @@ export default function EditorPage() {
 
   const [activeAssetId, setActiveAssetId] = useState(null);
   const [selectedClipId, setSelectedClipId] = useState(null);
+  const [selectedCaptionId, setSelectedCaptionId] = useState(null);
+  const [showCaptions, setShowCaptions] = useState(true);
   const [timelineTime, setTimelineTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [isExportOpen, setIsExportOpen] = useState(false);  
+  const [isExportOpen, setIsExportOpen] = useState(false);
+
+  const isDirty =
+    !isLoadingProject &&
+    Boolean(lastSavedJsonRef.current) &&
+    JSON.stringify(project) !== lastSavedJsonRef.current;
+
+  // Load project from MySQL & hydrate ONLY this project's scoped Source Bin
+  useEffect(() => {
+    let active = true;
+
+    async function bootstrap() {
+      setIsLoadingProject(true);
+      setLoadError(null);
+
+      try {
+        if (!projectId || projectId === 'local-draft') {
+          const created = await createProject({ title: 'Untitled Project' });
+          if (active) {
+            navigate(`/editor/${created.id}`, { replace: true });
+          }
+          return;
+        }
+
+        const [loadedProject, scopedAssets] = await Promise.all([
+          getProject(projectId),
+          fetchAssets(projectId).catch(() => []),
+        ]);
+
+        if (!active) return;
+
+        const scopedMap = {};
+        for (const asset of scopedAssets) {
+          scopedMap[asset.assetId] = asset;
+        }
+        for (const clip of loadedProject.clips || []) {
+          if (loadedProject.assets?.[clip.assetId] && !scopedMap[clip.assetId]) {
+            scopedMap[clip.assetId] = loadedProject.assets[clip.assetId];
+          }
+        }
+
+        const hydrated = {
+          ...loadedProject,
+          assets: scopedMap,
+          captions: Array.isArray(loadedProject.captions)
+            ? loadedProject.captions
+            : [],
+        };
+
+        lastSavedJsonRef.current = JSON.stringify(hydrated);
+        setHistory(createHistoryState(hydrated));
+        setSelectedClipId(null);
+        setSelectedCaptionId(null);
+        setTimelineTime(0);
+
+        const firstAssetId =
+          hydrated.clips[0]?.assetId || Object.keys(hydrated.assets)[0] || null;
+        setActiveAssetId(firstAssetId);
+      } catch (err) {
+        if (active) {
+          setLoadError(err.message || 'Could not load project.');
+        }
+      } finally {
+        if (active) {
+          setIsLoadingProject(false);
+        }
+      }
+    }
+
+    bootstrap();
+    return () => {
+      active = false;
+    };
+  }, [projectId, navigate]);
+
+  const handleSave = useCallback(async () => {
+    if (!project.id || project.id === 'local-draft' || isSaving) return project;
+    setIsSaving(true);
+    setSaveError(null);
+    try {
+      const res = await saveProject(project.id, project);
+      const savedDoc = {
+        ...res.project,
+        captions: Array.isArray(res.project.captions)
+          ? res.project.captions
+          : project.captions || [],
+      };
+      lastSavedJsonRef.current = JSON.stringify(savedDoc);
+      setHistory((prev) => ({ ...prev, present: savedDoc }));
+      return savedDoc;
+    } catch (err) {
+      setSaveError(err.message || 'Save failed.');
+      throw err;
+    } finally {
+      setIsSaving(false);
+    }
+  }, [project, isSaving]);
 
   const assetsList = Object.values(activeProject.assets);
   const activeAsset = activeAssetId ? activeProject.assets[activeAssetId] : null;
@@ -108,19 +225,16 @@ export default function EditorPage() {
     setActiveAssetId(asset.assetId);
   };
 
-  const handleSplitAtTime = useCallback(
-    (time) => {
-      setIsPlaying(false);
-      let createdId = null;
-      setHistory((prev) => {
-        const res = splitClipAtTimelineTime(prev.present, time);
-        createdId = res.createdClipId;
-        return pushHistory(prev, res.project);
-      });
-      if (createdId) setSelectedClipId(createdId);
-    },
-    []
-  );
+  const handleSplitAtTime = useCallback((time) => {
+    setIsPlaying(false);
+    let createdId = null;
+    setHistory((prev) => {
+      const res = splitClipAtTimelineTime(prev.present, time);
+      createdId = res.createdClipId;
+      return pushHistory(prev, res.project);
+    });
+    if (createdId) setSelectedClipId(createdId);
+  }, []);
 
   const handleTrimClip = useCallback(
     (clipId, range) => {
@@ -166,41 +280,76 @@ export default function EditorPage() {
     [commitProject]
   );
 
-  const handleUpdateClipTitle = useCallback(
-    (clipId, title) => {
-      setHistory((prev) => ({
-        ...prev,
-        present: updateClipTitle(prev.present, clipId, title),
-      }));
+  const handleUpdateClipTitle = useCallback((clipId, title) => {
+    setHistory((prev) => ({
+      ...prev,
+      present: updateClipTitle(prev.present, clipId, title),
+    }));
+  }, []);
+
+  // Caption handlers
+  const handleReplaceCaptions = useCallback(
+    (nextCaptions) => {
+      commitProject((prev) => ({ ...prev, captions: nextCaptions }));
+      setSelectedCaptionId(nextCaptions[0]?.id || null);
     },
-    []
+    [commitProject]
   );
 
-  // Hydrate Source Bin with previously uploaded media from the API
-useEffect(() => {
-  let active = true;
-  fetchAssets()
-    .then((serverAssets) => {
-      if (!active || serverAssets.length === 0) return;
-      setHistory((prev) => {
-        let nextProject = prev.present;
-        for (const asset of serverAssets) {
-          if (!nextProject.assets[asset.assetId]) {
-            nextProject = registerAsset(nextProject, asset);
-          }
-        }
-        return { ...prev, present: nextProject };
-      });
-    })
-    .catch(() => {
-      // Non-fatal if API is offline on initial load
+  const handleUpdateCaption = useCallback((captionId, patch) => {
+    setHistory((prev) => {
+      const existing = Array.isArray(prev.present.captions)
+        ? prev.present.captions
+        : [];
+      const updated = existing
+        .map((cap) => (cap.id === captionId ? { ...cap, ...patch } : cap))
+        .sort((a, b) => a.start - b.start);
+      return {
+        ...prev,
+        present: { ...prev.present, captions: updated },
+      };
     });
-  return () => {
-    active = false;
-  };
-}, []);
+  }, []);
 
-  // Clamp playhead if sequence shrinks after trim/delete/undo
+  const handleAddCaption = useCallback(
+    (atTime) => {
+      const total = getTotalTimelineDuration(activeProject.clips);
+      const start = Math.round(Math.max(0, Number(atTime) || 0) * 1000) / 1000;
+      const end =
+        Math.round(
+          Math.min(total > start ? total : start + 2.5, start + 2.5) * 1000
+        ) / 1000;
+
+      const newCap = {
+        id: `cap_${Date.now().toString(36)}`,
+        start,
+        end: Math.max(start + 0.5, end),
+        text: 'New caption',
+      };
+
+      commitProject((prev) => {
+        const list = Array.isArray(prev.captions) ? prev.captions : [];
+        return {
+          ...prev,
+          captions: [...list, newCap].sort((a, b) => a.start - b.start),
+        };
+      });
+      setSelectedCaptionId(newCap.id);
+    },
+    [activeProject.clips, commitProject]
+  );
+
+  const handleDeleteCaption = useCallback(
+    (captionId) => {
+      commitProject((prev) => ({
+        ...prev,
+        captions: (prev.captions || []).filter((c) => c.id !== captionId),
+      }));
+      setSelectedCaptionId((curr) => (curr === captionId ? null : curr));
+    },
+    [commitProject]
+  );
+
   useEffect(() => {
     const total = getTotalTimelineDuration(activeProject.clips);
     if (activeProject.clips.length > 0 && timelineTime > total) {
@@ -208,12 +357,17 @@ useEffect(() => {
     }
   }, [activeProject.clips, timelineTime]);
 
-  // Global NLE keyboard shortcuts
+  // Global NLE keyboard shortcuts (including Ctrl+S)
   useEffect(() => {
     const onKeyDown = (e) => {
       const tag = e.target?.tagName;
       const isTyping = tag === 'INPUT' || tag === 'TEXTAREA';
 
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        handleSave().catch(() => {});
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
@@ -257,6 +411,7 @@ useEffect(() => {
     activeAsset,
     timelineTime,
     selectedClipId,
+    handleSave,
     handleUndo,
     handleRedo,
     handleSplitAtTime,
@@ -268,6 +423,30 @@ useEffect(() => {
   };
 
   const activeRailItem = RAIL_ITEMS.find((item) => item.id === activePanel);
+
+  if (isLoadingProject) {
+    return (
+      <div className="h-screen w-screen bg-canvas text-text-primary flex items-center justify-center gap-2 text-[12px]">
+        <Loader2 size={16} className="animate-spin text-accent" />
+        Loading project workspace...
+      </div>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <div className="h-screen w-screen bg-canvas text-text-primary flex flex-col items-center justify-center gap-3 p-4">
+        <div className="flex items-center gap-2 text-status-error text-[13px] font-medium">
+          <AlertCircle size={16} />
+          {loadError}
+        </div>
+        <Button variant="secondary" size="standard" onClick={() => navigate('/')}>
+          <ArrowLeft size={14} />
+          Back to Projects
+        </Button>
+      </div>
+    );
+  }
 
   return (
     <div className="h-screen w-screen overflow-hidden bg-canvas text-text-primary flex flex-col gap-[2px]">
@@ -296,6 +475,18 @@ useEffect(() => {
             aria-label="Project title"
             className="h-7 px-2 rounded-[4px] bg-transparent hover:bg-interactive focus:bg-interactive border border-transparent focus:border-border-strong text-[13px] font-semibold text-text-primary w-52 truncate"
           />
+          <span
+            className={`text-[10px] font-mono px-1.5 py-0.5 rounded-[3px] border ${
+              saveError
+                ? 'text-status-error border-status-error/50 bg-base'
+                : isDirty
+                  ? 'text-status-warning border-status-warning/40 bg-base'
+                  : 'text-text-muted border-border-subtle bg-base'
+            }`}
+            title={saveError || undefined}
+          >
+            {saveError ? 'Save Error' : isDirty ? 'Unsaved' : 'Saved'}
+          </span>
         </div>
 
         {/* Center Undo/Redo */}
@@ -323,28 +514,43 @@ useEffect(() => {
         {/* Right Actions */}
         <div className="flex items-center gap-2">
           <Button
-  variant="primary"
-  size="compact"
-  disabled={activeProject.clips.length === 0}
-  onClick={() => {
-    setIsPlaying(false);
-    setIsExportOpen(true);
-  }}
-  title={
-    activeProject.clips.length === 0
-      ? 'Add at least one clip to the timeline to export'
-      : 'Export sequence as MP4'
-  }
->
-  <Download size={14} strokeWidth={1.75} />
-  Export
-</Button>
+            variant="secondary"
+            size="compact"
+            disabled={isSaving || !isDirty}
+            onClick={() => handleSave().catch(() => {})}
+            title="Save project to MySQL (Ctrl+S)"
+          >
+            {isSaving ? (
+              <Loader2 size={14} className="animate-spin" />
+            ) : isDirty ? (
+              <Save size={14} strokeWidth={1.75} />
+            ) : (
+              <Check size={14} strokeWidth={1.75} className="text-status-success" />
+            )}
+            {isSaving ? 'Saving...' : 'Save'}
+          </Button>
+          <Button
+            variant="primary"
+            size="compact"
+            disabled={activeProject.clips.length === 0}
+            onClick={() => {
+              setIsPlaying(false);
+              setIsExportOpen(true);
+            }}
+            title={
+              activeProject.clips.length === 0
+                ? 'Add at least one clip to the timeline to export'
+                : 'Export sequence as MP4'
+            }
+          >
+            <Download size={14} strokeWidth={1.75} />
+            Export
+          </Button>
         </div>
       </header>
 
       {/* 2. Middle Workspace Row */}
       <div className="flex-1 min-h-0 flex gap-[2px]">
-        {/* Left Icon Rail (44px) */}
         <nav
           aria-label="Workspace panels"
           className="w-11 shrink-0 bg-elevated flex flex-col items-center py-2 gap-1"
@@ -372,7 +578,6 @@ useEffect(() => {
           })}
         </nav>
 
-        {/* Collapsible Left Panel (280px) */}
         {activeRailItem && (
           <Panel
             title={activeRailItem.label}
@@ -385,6 +590,7 @@ useEffect(() => {
           >
             {activeRailItem.id === 'media' ? (
               <MediaBin
+                projectId={project.id}
                 assets={assetsList}
                 activeAssetId={activeAssetId}
                 onSelectAsset={(id) => {
@@ -394,6 +600,23 @@ useEffect(() => {
                 onAssetAdded={handleAssetAdded}
                 onAddToTimeline={handleAddToTimeline}
               />
+            ) : activeRailItem.id === 'captions' ? (
+              <CaptionsPanel
+                project={activeProject}
+                timelineTime={timelineTime}
+                selectedCaptionId={selectedCaptionId}
+                showCaptions={showCaptions}
+                onToggleShowCaptions={() => setShowCaptions((v) => !v)}
+                onSelectCaption={setSelectedCaptionId}
+                onSeek={(nextTime) => {
+                  setIsPlaying(false);
+                  setTimelineTime(nextTime);
+                }}
+                onReplaceCaptions={handleReplaceCaptions}
+                onUpdateCaption={handleUpdateCaption}
+                onAddCaption={handleAddCaption}
+                onDeleteCaption={handleDeleteCaption}
+              />
             ) : (
               <div className="p-4 h-full flex flex-col items-center justify-center text-center gap-2">
                 <p className="text-[12px] font-medium text-text-primary">
@@ -402,8 +625,6 @@ useEffect(() => {
                 <p className="text-[11px] text-text-secondary max-w-[200px]">
                   {activeRailItem.id === 'ai' &&
                     'AI highlight suggestions with source timestamps and editorial scores arrive in WEB-7.'}
-                  {activeRailItem.id === 'captions' &&
-                    'faster-whisper transcripts and editable subtitle segments arrive in WEB-6.'}
                   {activeRailItem.id === 'audio' &&
                     'Linked source audio appears on A1. Volume & mixing controls expand in later phases.'}
                 </p>
@@ -412,17 +633,16 @@ useEffect(() => {
           </Panel>
         )}
 
-        {/* Center Video Preview Viewport */}
         <VideoPreview
           project={activeProject}
           fallbackAsset={activeAsset}
           timelineTime={timelineTime}
           isPlaying={isPlaying}
+          showCaptions={showCaptions}
           onTimeChange={setTimelineTime}
           onPlayStateChange={setIsPlaying}
         />
 
-        {/* Right Inspector Panel (272px) */}
         <Panel
           title="Inspector"
           headerRight={
@@ -457,6 +677,7 @@ useEffect(() => {
         project={activeProject}
         timelineTime={timelineTime}
         selectedClipId={selectedClipId}
+        selectedCaptionId={selectedCaptionId}
         activeTool={activeTool}
         snapEnabled={snapEnabled}
         zoom={zoom}
@@ -468,17 +689,23 @@ useEffect(() => {
           setTimelineTime(nextTime);
         }}
         onSelectClip={setSelectedClipId}
+        onSelectCaption={(id) => {
+          setSelectedCaptionId(id);
+          setActivePanel('captions');
+        }}
         onSplitAtTime={handleSplitAtTime}
         onTrimPreview={handleTrimPreview}
         onTrimCommit={handleTrimCommit}
         onReorderClip={handleReorderClip}
         onDeleteClip={handleDeleteClip}
       />
+
       <ExportModal
-  project={activeProject}
-  isOpen={isExportOpen}
-  onClose={() => setIsExportOpen(false)}
-/>
+        project={activeProject}
+        isOpen={isExportOpen}
+        onClose={() => setIsExportOpen(false)}
+        onEnsureSaved={isDirty ? handleSave : undefined}
+      />
     </div>
   );
 }

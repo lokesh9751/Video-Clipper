@@ -157,6 +157,13 @@ router.put('/:id', async (req, res) => {
     }
 
     await conn.commit();
+    const assetIds = Object.keys(normalizedDoc.assets || {});
+for (const assetId of assetIds) {
+  await pool.query(
+    `INSERT IGNORE INTO project_assets (project_id, asset_id) VALUES (?, ?)`,
+    [projectId, assetId]
+  );
+}
     return res.json({
       project: normalizedDoc,
       savedAt: new Date().toISOString(),

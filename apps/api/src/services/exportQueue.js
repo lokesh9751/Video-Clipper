@@ -1,0 +1,208 @@
+import { Queue } from 'bullmq';
+import Redis from 'ioredis';
+import path from 'node:path';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import crypto from 'node:crypto';
+import { buildFfmpegExportPlan } from '@clipper/media-engine';
+import { pool } from '../database/db.js';
+
+export const EXPORT_QUEUE_NAME = 'video-exports';
+export const EXPORT_CANCEL_CHANNEL = 'clipper:export:cancel';
+
+const UPLOADS_DIR = path.resolve(import.meta.dirname, '../../uploads');
+const EXPORTS_DIR = path.resolve(import.meta.dirname, '../../exports');
+fs.mkdirSync(EXPORTS_DIR, { recursive: true });
+
+export const redisConnection = {
+  host: process.env.REDIS_HOST || '127.0.0.1',
+  port: Number(process.env.REDIS_PORT || 6379),
+  maxRetriesPerRequest: null,
+};
+
+export const exportQueue = new Queue(EXPORT_QUEUE_NAME, {
+  connection: redisConnection,
+});
+
+const redisPub = new Redis(redisConnection);
+
+export async function checkRedisAvailable() {
+  try {
+    const pong = await redisPub.ping();
+    return { available: pong === 'PONG' };
+  } catch (err) {
+    return { available: false, error: err.message };
+  }
+}
+
+function parseJsonColumn(value) {
+  if (!value) return null;
+  if (typeof value === 'string') return JSON.parse(value);
+  return value;
+}
+
+function sanitizeFileName(name) {
+  const cleaned = String(name || 'export')
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 60);
+  return cleaned || 'export';
+}
+
+export function mapExportRow(row, { includeInternalPath = false } = {}) {
+  if (!row) return null;
+  const mapped = {
+    id: row.id,
+    projectId: row.project_id,
+    status: row.status,
+    progress: row.progress,
+    settings: parseJsonColumn(row.settings_json),
+    totalDuration: row.total_duration,
+    outputFilename: row.output_filename,
+    downloadUrl: row.download_url,
+    outputMetadata: parseJsonColumn(row.output_metadata_json),
+    error: row.error_message,
+    createdAt: row.created_at,
+    completedAt: row.completed_at,
+  };
+  if (includeInternalPath) {
+    mapped.outputPath = row.output_path;
+  }
+  return mapped;
+}
+
+export async function enqueueExportJob({ project, exportSettings }) {
+  const exportId = `exp_${crypto.randomUUID().slice(0, 12)}`;
+  const safeBase = sanitizeFileName(project.title);
+  const outputFilename = `${safeBase}_${exportId}.mp4`;
+  const outputPath = path.join(EXPORTS_DIR, outputFilename);
+
+  // Validate project + source files synchronously before queueing
+  const plan = buildFfmpegExportPlan({
+    project,
+    exportSettings,
+    outputPath,
+    resolveAssetPath: (asset) => {
+      const safeName = path.basename(asset.filename || '');
+      if (!safeName) return null;
+      const fullPath = path.join(UPLOADS_DIR, safeName);
+      return fs.existsSync(fullPath) ? fullPath : null;
+    },
+  });
+
+  const hasCaptions =
+    Array.isArray(project.captions) &&
+    project.captions.some((c) => String(c?.text || '').trim().length > 0);
+
+  const mergedSettings = {
+    ...plan.settings,
+    burnCaptions: Boolean(exportSettings?.burnCaptions) && hasCaptions,
+    captionStyle: exportSettings?.captionStyle || 'box',
+  };
+
+  // Only link project_id if it exists in MySQL projects table
+  let dbProjectId = null;
+  if (project.id) {
+    const [rows] = await pool.query('SELECT id FROM projects WHERE id = ?', [
+      project.id,
+    ]);
+    if (rows.length > 0) {
+      dbProjectId = project.id;
+    } else {
+      const title =
+        String(project.title || 'Untitled Project').trim().slice(0, 255) ||
+        'Untitled Project';
+      await pool.query(
+        `INSERT IGNORE INTO projects (id, title, schema_version, clip_count, total_duration)
+         VALUES (?, ?, ?, ?, 0)`,
+        [
+          project.id,
+          title,
+          project.schemaVersion || 1,
+          project.clips?.length || 0,
+        ]
+      );
+      dbProjectId = project.id;
+    }
+  }
+
+  await pool.query(
+    `INSERT INTO exports (
+      id, project_id, status, progress, settings_json, total_duration,
+      output_filename, output_path
+    ) VALUES (?, ?, 'queued', 0, ?, ?, ?, ?)`,
+    [
+      exportId,
+      dbProjectId,
+      JSON.stringify(mergedSettings),
+      plan.totalDuration,
+      outputFilename,
+      outputPath,
+    ]
+  );
+
+  await exportQueue.add(
+    'render-mp4',
+    {
+      exportId,
+      project,
+      exportSettings: mergedSettings,
+      outputFilename,
+      outputPath,
+    },
+    {
+      jobId: exportId,
+      removeOnComplete: 50,
+      removeOnFail: 50,
+    }
+  );
+
+  return getExportJob(exportId);
+}
+
+export async function getExportJob(exportId, options = {}) {
+  const [rows] = await pool.query('SELECT * FROM exports WHERE id = ?', [
+    exportId,
+  ]);
+  return rows.length ? mapExportRow(rows[0], options) : null;
+}
+
+export async function listProjectExports(projectId) {
+  const [rows] = await pool.query(
+    `SELECT * FROM exports
+     WHERE project_id = ?
+     ORDER BY created_at DESC
+     LIMIT 10`,
+    [projectId]
+  );
+  return rows.map((row) => mapExportRow(row));
+}
+
+export async function cancelExportJob(exportId) {
+  const existing = await getExportJob(exportId, { includeInternalPath: true });
+  if (!existing) return null;
+
+  if (existing.status === 'queued' || existing.status === 'processing') {
+    await pool.query(
+      `UPDATE exports
+       SET status = 'cancelled', error_message = 'Export cancelled by user.'
+       WHERE id = ? AND status IN ('queued', 'processing')`,
+      [exportId]
+    );
+
+    // Remove from BullMQ if still waiting in queue
+    const bullJob = await exportQueue.getJob(exportId);
+    if (bullJob) {
+      const state = await bullJob.getState();
+      if (state === 'waiting' || state === 'delayed') {
+        await bullJob.remove().catch(() => {});
+      }
+    }
+
+    // Signal active worker to kill running FFmpeg process
+    await redisPub.publish(EXPORT_CANCEL_CHANNEL, exportId);
+    await fsp.unlink(existing.outputPath).catch(() => {});
+  }
+
+  return getExportJob(exportId);
+}

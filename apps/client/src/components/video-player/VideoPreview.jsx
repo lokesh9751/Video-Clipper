@@ -9,66 +9,133 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import {
+  findClipAtTimelineTime,
+  getTotalTimelineDuration,
+} from '@clipper/editor-core';
 import { Button } from '@/components/common/Button';
 import { resolveMediaUrl } from '@/services/assetsApi';
 import { formatTimecode } from '@/utils/formatters';
 
-export function VideoPreview({ asset }) {
+export function VideoPreview({
+  project,
+  fallbackAsset,
+  timelineTime,
+  isPlaying,
+  onTimeChange,
+  onPlayStateChange,
+}) {
   const videoRef = useRef(null);
-  const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
   const [playbackError, setPlaybackError] = useState(null);
 
-  const mediaUrl = asset ? resolveMediaUrl(asset.url) : '';
-  const duration = asset?.duration || 0;
-  const fps = asset?.fps || 30;
+  const hasClips = project.clips.length > 0;
+  const totalDuration = hasClips
+    ? getTotalTimelineDuration(project.clips)
+    : fallbackAsset?.duration || 0;
 
-  // Reset playback state when switching assets
+  const activeHit = hasClips
+    ? findClipAtTimelineTime(project.clips, timelineTime)
+    : null;
+
+  const activeAsset = hasClips
+    ? activeHit
+      ? project.assets[activeHit.clip.assetId]
+      : null
+    : fallbackAsset;
+
+  const mediaUrl = activeAsset ? resolveMediaUrl(activeAsset.url) : '';
+  const fps = activeAsset?.fps || project.settings.fps || 30;
+  const targetSourceTime = hasClips
+    ? activeHit?.sourceTime ?? 0
+    : Math.min(timelineTime, totalDuration);
+
+  // Clear playback error when source file changes
   useEffect(() => {
-    setIsPlaying(false);
-    setCurrentTime(0);
     setPlaybackError(null);
-  }, [asset?.assetId]);
+  }, [activeAsset?.assetId]);
 
-  const togglePlay = () => {
+  // Keep <video> currentTime synced when scrubbing or switching clips
+  useEffect(() => {
     const video = videoRef.current;
-    if (!video || !asset || playbackError) return;
-    if (video.paused) {
+    if (!video || !activeAsset || playbackError) return;
+
+    const drift = Math.abs(video.currentTime - targetSourceTime);
+    if (drift > 0.12) {
+      try {
+        video.currentTime = targetSourceTime;
+      } catch {
+        // Ignore seek before metadata is loaded; handled in onLoadedMetadata
+      }
+    }
+  }, [targetSourceTime, activeAsset?.assetId, playbackError]);
+
+  // Keep <video> play/pause synced with editor isPlaying state
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !activeAsset || playbackError) return;
+
+    if (isPlaying && video.paused) {
       video.play().catch(() => {
-        setPlaybackError('Browser could not start playback for this video.');
+        onPlayStateChange(false);
       });
-    } else {
+    } else if (!isPlaying && !video.paused) {
       video.pause();
+    }
+  }, [isPlaying, activeAsset?.assetId, playbackError, onPlayStateChange]);
+
+  const handleLoadedMetadata = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.currentTime = targetSourceTime;
+    if (isPlaying) {
+      video.play().catch(() => onPlayStateChange(false));
     }
   };
 
-  // Spacebar toggles play/pause when not typing in an input
-  useEffect(() => {
-    const handleKeyDown = (e) => {
-      if (e.code !== 'Space') return;
-      const tag = e.target?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'BUTTON') return;
-      if (!asset) return;
-      e.preventDefault();
-      const video = videoRef.current;
-      if (!video) return;
-      if (video.paused) {
-        video.play().catch(() => {});
+  const handleTimeUpdate = (e) => {
+    const video = e.currentTarget;
+    if (!isPlaying) return;
+
+    if (!hasClips) {
+      onTimeChange(video.currentTime);
+      return;
+    }
+
+    if (!activeHit) {
+      onPlayStateChange(false);
+      return;
+    }
+
+    const { clip, index } = activeHit;
+    const epsilon = 0.04;
+
+    if (video.currentTime >= clip.sourceEnd - epsilon) {
+      const nextClip = project.clips[index + 1];
+      if (nextClip) {
+        onTimeChange(nextClip.timelineStart);
+        if (nextClip.assetId === clip.assetId) {
+          video.currentTime = nextClip.sourceStart;
+        }
       } else {
         video.pause();
+        onTimeChange(totalDuration);
+        onPlayStateChange(false);
       }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [asset]);
+      return;
+    }
 
-  const seekTo = (nextTime) => {
-    const video = videoRef.current;
-    if (!video || !asset) return;
-    const clamped = Math.max(0, Math.min(duration, nextTime));
-    video.currentTime = clamped;
-    setCurrentTime(clamped);
+    const nextTimelineTime =
+      clip.timelineStart + Math.max(0, video.currentTime - clip.sourceStart);
+    onTimeChange(Math.min(totalDuration, nextTimelineTime));
+  };
+
+  const togglePlay = () => {
+    if (!activeAsset || playbackError) return;
+    if (!isPlaying && totalDuration > 0 && timelineTime >= totalDuration - 0.05) {
+      onTimeChange(0);
+    }
+    onPlayStateChange(!isPlaying);
   };
 
   const toggleMute = () => {
@@ -81,15 +148,21 @@ export function VideoPreview({ asset }) {
   return (
     <section className="flex-1 min-w-0 bg-canvas flex flex-col">
       {/* Preview Matte */}
-      <div className="flex-1 min-h-0 flex items-center justify-center p-3 bg-canvas overflow-hidden">
-        {!asset ? (
+      <div className="flex-1 min-h-0 flex items-center justify-center p-3 bg-canvas overflow-hidden relative">
+        {hasClips && activeHit && (
+          <div className="absolute top-2 left-3 z-10 px-2 py-0.5 rounded-[3px] bg-elevated/90 border border-border-subtle text-[10px] font-mono text-text-secondary pointer-events-none">
+            SEQ &middot; {activeHit.clip.title}
+          </div>
+        )}
+
+        {!activeAsset ? (
           <div className="w-full max-w-2xl aspect-video bg-base border border-border-subtle flex flex-col items-center justify-center gap-1.5 select-none">
             <Film size={20} strokeWidth={1.5} className="text-text-muted" />
             <span className="text-[12px] text-text-secondary">
               No source media loaded
             </span>
             <span className="text-[11px] font-mono text-text-muted">
-              Import a video in the Media panel to preview
+              Import a video in Media and click Add to Timeline
             </span>
           </div>
         ) : playbackError ? (
@@ -103,21 +176,24 @@ export function VideoPreview({ asset }) {
               Browser preview unavailable for this codec
             </p>
             <p className="text-[11px] text-text-secondary max-w-md">
-              {playbackError} FFprobe still read its metadata ({asset.videoCodec.toUpperCase()}, {asset.width}&times;{asset.height}). For browser preview, use H.264 MP4 or WebM.
+              {playbackError} ({activeAsset.videoCodec.toUpperCase()},{' '}
+              {activeAsset.width}&times;{activeAsset.height})
             </p>
           </div>
         ) : (
           <video
-            key={asset.assetId}
+            key={activeAsset.assetId}
             ref={videoRef}
             src={mediaUrl}
             playsInline
-            preload="metadata"
+            muted={isMuted}
+            preload="auto"
             onClick={togglePlay}
-            onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-            onPlay={() => setIsPlaying(true)}
-            onPause={() => setIsPlaying(false)}
-            onEnded={() => setIsPlaying(false)}
+            onLoadedMetadata={handleLoadedMetadata}
+            onTimeUpdate={handleTimeUpdate}
+            onEnded={() => {
+              if (!hasClips) onPlayStateChange(false);
+            }}
             onError={() =>
               setPlaybackError(
                 'Your browser cannot natively decode this container or video codec.'
@@ -133,11 +209,14 @@ export function VideoPreview({ asset }) {
         <input
           type="range"
           min={0}
-          max={duration || 0}
+          max={totalDuration || 0}
           step={0.01}
-          value={Math.min(currentTime, duration || 0)}
-          disabled={!asset || Boolean(playbackError)}
-          onChange={(e) => seekTo(Number(e.target.value))}
+          value={Math.min(timelineTime, totalDuration || 0)}
+          disabled={!activeAsset || Boolean(playbackError)}
+          onChange={(e) => {
+            onPlayStateChange(false);
+            onTimeChange(Number(e.target.value));
+          }}
           aria-label="Preview scrubber"
           className="w-full h-1 accent-accent cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
         />
@@ -146,10 +225,10 @@ export function VideoPreview({ asset }) {
       {/* Transport Bar (36px) */}
       <div className="h-9 shrink-0 bg-elevated px-3 flex items-center justify-between gap-2">
         <div className="tabular-timecode text-[12px] text-text-primary">
-          {formatTimecode(currentTime, fps)}
+          {formatTimecode(timelineTime, fps)}
           <span className="text-text-muted">
             {' '}
-            / {formatTimecode(duration, fps)}
+            / {formatTimecode(totalDuration, fps)}
           </span>
         </div>
 
@@ -157,8 +236,11 @@ export function VideoPreview({ asset }) {
           <Button
             variant="ghost"
             size="icon"
-            disabled={!asset || Boolean(playbackError)}
-            onClick={() => seekTo(0)}
+            disabled={!activeAsset || Boolean(playbackError)}
+            onClick={() => {
+              onPlayStateChange(false);
+              onTimeChange(0);
+            }}
             title="Jump to start"
           >
             <SkipBack size={14} strokeWidth={1.75} />
@@ -166,7 +248,7 @@ export function VideoPreview({ asset }) {
           <Button
             variant="secondary"
             size="icon"
-            disabled={!asset || Boolean(playbackError)}
+            disabled={!activeAsset || Boolean(playbackError)}
             onClick={togglePlay}
             title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
           >
@@ -179,8 +261,11 @@ export function VideoPreview({ asset }) {
           <Button
             variant="ghost"
             size="icon"
-            disabled={!asset || Boolean(playbackError)}
-            onClick={() => seekTo(duration)}
+            disabled={!activeAsset || Boolean(playbackError)}
+            onClick={() => {
+              onPlayStateChange(false);
+              onTimeChange(totalDuration);
+            }}
             title="Jump to end"
           >
             <SkipForward size={14} strokeWidth={1.75} />
@@ -188,7 +273,7 @@ export function VideoPreview({ asset }) {
           <Button
             variant="ghost"
             size="icon"
-            disabled={!asset || !asset.hasAudio || Boolean(playbackError)}
+            disabled={!activeAsset || !activeAsset.hasAudio || Boolean(playbackError)}
             onClick={toggleMute}
             title={isMuted ? 'Unmute' : 'Mute'}
           >
@@ -201,7 +286,7 @@ export function VideoPreview({ asset }) {
         </div>
 
         <div className="text-[11px] font-mono text-text-secondary">
-          {asset ? `${asset.width}×${asset.height} · FIT` : 'FIT'}
+          {activeAsset ? `${activeAsset.width}×${activeAsset.height} · FIT` : 'FIT'}
         </div>
       </div>
     </section>

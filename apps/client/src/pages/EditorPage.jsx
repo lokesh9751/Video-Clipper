@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -6,27 +6,37 @@ import {
   Captions,
   Download,
   Film,
-  Magnet,
-  MousePointer2,
   Redo2,
   Save,
-  Scissors,
   SlidersHorizontal,
   Sparkles,
   Undo2,
-  ZoomIn,
-  ZoomOut,
 } from 'lucide-react';
+import {
+  addClipFromAsset,
+  canRedo,
+  canUndo,
+  createHistoryState,
+  createProjectDocument,
+  deleteClip,
+  getTotalTimelineDuration,
+  pushHistory,
+  redoHistory,
+  registerAsset,
+  reorderClip,
+  splitClipAtTimelineTime,
+  trimClip,
+  undoHistory,
+  updateClipTitle,
+} from '@clipper/editor-core';
 import { Button } from '@/components/common/Button';
 import { Panel } from '@/components/common/Panel';
 import { MediaBin } from '@/components/media/MediaBin';
 import { VideoPreview } from '@/components/video-player/VideoPreview';
-import {
-  formatAspectRatio,
-  formatBitrate,
-  formatDuration,
-  formatFileSize,
-} from '@/utils/formatters';
+import { Timeline } from '@/components/timeline/Timeline';
+import { ClipInspector } from '@/components/clip-editor/ClipInspector';
+import { ExportModal } from '@/components/export/ExportModal';
+import { fetchAssets } from '@/services/assetsApi';
 
 const RAIL_ITEMS = [
   { id: 'media', label: 'Media', icon: Film, phase: 'WEB-2' },
@@ -35,67 +45,229 @@ const RAIL_ITEMS = [
   { id: 'audio', label: 'Audio', icon: AudioLines, phase: 'WEB-3' },
 ];
 
-const TRACKS = [
-  {
-    id: 'V1',
-    label: 'V1',
-    type: 'video',
-    height: 'h-12',
-    badgeClass: 'text-text-primary bg-track-video border-track-video-border',
-  },
-  {
-    id: 'A1',
-    label: 'A1',
-    type: 'audio',
-    height: 'h-9',
-    badgeClass: 'text-text-primary bg-track-audio border-track-audio-border',
-  },
-  {
-    id: 'C1',
-    label: 'C1',
-    type: 'caption',
-    height: 'h-7',
-    badgeClass: 'text-text-primary bg-track-caption border-track-caption-border',
-  },
-];
-
-function MetadataRow({ label, value }) {
-  return (
-    <div className="flex items-center justify-between gap-2 py-1.5 border-b border-border-subtle text-[11px]">
-      <span className="text-text-secondary">{label}</span>
-      <span className="font-mono text-text-primary text-right truncate max-w-[155px]">
-        {value}
-      </span>
-    </div>
-  );
-}
-
 export default function EditorPage() {
   const navigate = useNavigate();
-  const [projectTitle, setProjectTitle] = useState('Untitled Project');
+
+  // Shared project document wrapped in undo/redo history
+  const [history, setHistory] = useState(() =>
+    createHistoryState(createProjectDocument({ title: 'Untitled Project' }))
+  );
+  const project = history.present;
+
+  // Draft state while actively dragging trim handles (committed on pointerup)
+  const [trimDraftProject, setTrimDraftProject] = useState(null);
+  const activeProject = trimDraftProject || project;
+  const trimDraftRef = useRef(null);
+
   const [activePanel, setActivePanel] = useState('media');
   const [activeTool, setActiveTool] = useState('select');
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [zoom, setZoom] = useState(100);
 
-  // WEB-2: Imported source assets & active preview selection
-  const [assets, setAssets] = useState([]);
   const [activeAssetId, setActiveAssetId] = useState(null);
+  const [selectedClipId, setSelectedClipId] = useState(null);
+  const [timelineTime, setTimelineTime] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isExportOpen, setIsExportOpen] = useState(false);  
 
-  const activeAsset =
-    assets.find((item) => item.assetId === activeAssetId) || null;
+  const assetsList = Object.values(activeProject.assets);
+  const activeAsset = activeAssetId ? activeProject.assets[activeAssetId] : null;
+  const selectedIndex = activeProject.clips.findIndex(
+    (c) => c.id === selectedClipId
+  );
+  const selectedClip =
+    selectedIndex >= 0 ? activeProject.clips[selectedIndex] : null;
+
+  const commitProject = useCallback((updater) => {
+    setHistory((prev) => {
+      const next = updater(prev.present);
+      return pushHistory(prev, next);
+    });
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    setIsPlaying(false);
+    setHistory((prev) => undoHistory(prev));
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    setIsPlaying(false);
+    setHistory((prev) => redoHistory(prev));
+  }, []);
 
   const handleAssetAdded = (newAsset) => {
-    setAssets((prev) => [newAsset, ...prev]);
+    setHistory((prev) => ({
+      ...prev,
+      present: registerAsset(prev.present, newAsset),
+    }));
     setActiveAssetId(newAsset.assetId);
   };
+
+  const handleAddToTimeline = (asset) => {
+    commitProject((prev) => addClipFromAsset(prev, asset));
+    setActiveAssetId(asset.assetId);
+  };
+
+  const handleSplitAtTime = useCallback(
+    (time) => {
+      setIsPlaying(false);
+      let createdId = null;
+      setHistory((prev) => {
+        const res = splitClipAtTimelineTime(prev.present, time);
+        createdId = res.createdClipId;
+        return pushHistory(prev, res.project);
+      });
+      if (createdId) setSelectedClipId(createdId);
+    },
+    []
+  );
+
+  const handleTrimClip = useCallback(
+    (clipId, range) => {
+      setIsPlaying(false);
+      commitProject((prev) => trimClip(prev, clipId, range));
+    },
+    [commitProject]
+  );
+
+  const handleTrimPreview = useCallback(
+    (clipId, range) => {
+      setIsPlaying(false);
+      const next = trimClip(project, clipId, range);
+      trimDraftRef.current = next;
+      setTrimDraftProject(next);
+    },
+    [project]
+  );
+
+  const handleTrimCommit = useCallback(() => {
+    const finalDraft = trimDraftRef.current;
+    trimDraftRef.current = null;
+    setTrimDraftProject(null);
+    if (finalDraft && finalDraft !== project) {
+      setHistory((prev) => pushHistory(prev, finalDraft));
+    }
+  }, [project]);
+
+  const handleReorderClip = useCallback(
+    (clipId, toIndex) => {
+      setIsPlaying(false);
+      commitProject((prev) => reorderClip(prev, clipId, toIndex));
+    },
+    [commitProject]
+  );
+
+  const handleDeleteClip = useCallback(
+    (clipId) => {
+      setIsPlaying(false);
+      commitProject((prev) => deleteClip(prev, clipId));
+      setSelectedClipId((curr) => (curr === clipId ? null : curr));
+    },
+    [commitProject]
+  );
+
+  const handleUpdateClipTitle = useCallback(
+    (clipId, title) => {
+      setHistory((prev) => ({
+        ...prev,
+        present: updateClipTitle(prev.present, clipId, title),
+      }));
+    },
+    []
+  );
+
+  // Hydrate Source Bin with previously uploaded media from the API
+useEffect(() => {
+  let active = true;
+  fetchAssets()
+    .then((serverAssets) => {
+      if (!active || serverAssets.length === 0) return;
+      setHistory((prev) => {
+        let nextProject = prev.present;
+        for (const asset of serverAssets) {
+          if (!nextProject.assets[asset.assetId]) {
+            nextProject = registerAsset(nextProject, asset);
+          }
+        }
+        return { ...prev, present: nextProject };
+      });
+    })
+    .catch(() => {
+      // Non-fatal if API is offline on initial load
+    });
+  return () => {
+    active = false;
+  };
+}, []);
+
+  // Clamp playhead if sequence shrinks after trim/delete/undo
+  useEffect(() => {
+    const total = getTotalTimelineDuration(activeProject.clips);
+    if (activeProject.clips.length > 0 && timelineTime > total) {
+      setTimelineTime(total);
+    }
+  }, [activeProject.clips, timelineTime]);
+
+  // Global NLE keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      const tag = e.target?.tagName;
+      const isTyping = tag === 'INPUT' || tag === 'TEXTAREA';
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+
+      if (isTyping) return;
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        if (activeProject.clips.length > 0 || activeAsset) {
+          setIsPlaying((p) => !p);
+        }
+      } else if (e.key.toLowerCase() === 'v') {
+        setActiveTool('select');
+      } else if (e.key.toLowerCase() === 'b') {
+        setActiveTool('split');
+      } else if (e.key.toLowerCase() === 'n') {
+        setSnapEnabled((s) => !s);
+      } else if (e.key.toLowerCase() === 's') {
+        handleSplitAtTime(timelineTime);
+      } else if (
+        (e.key === 'Delete' || e.key === 'Backspace') &&
+        selectedClipId
+      ) {
+        e.preventDefault();
+        handleDeleteClip(selectedClipId);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    activeProject.clips.length,
+    activeAsset,
+    timelineTime,
+    selectedClipId,
+    handleUndo,
+    handleRedo,
+    handleSplitAtTime,
+    handleDeleteClip,
+  ]);
 
   const handleRailClick = (panelId) => {
     setActivePanel((current) => (current === panelId ? null : panelId));
   };
 
   const activeRailItem = RAIL_ITEMS.find((item) => item.id === activePanel);
-  const tickCount = Math.max(8, Math.round((zoom / 100) * 16));
 
   return (
     <div className="h-screen w-screen overflow-hidden bg-canvas text-text-primary flex flex-col gap-[2px]">
@@ -114,8 +286,13 @@ export default function EditorPage() {
           <span className="h-4 w-px bg-border-default" />
           <input
             type="text"
-            value={projectTitle}
-            onChange={(e) => setProjectTitle(e.target.value)}
+            value={project.title}
+            onChange={(e) =>
+              setHistory((prev) => ({
+                ...prev,
+                present: { ...prev.present, title: e.target.value },
+              }))
+            }
             aria-label="Project title"
             className="h-7 px-2 rounded-[4px] bg-transparent hover:bg-interactive focus:bg-interactive border border-transparent focus:border-border-strong text-[13px] font-semibold text-text-primary w-52 truncate"
           />
@@ -126,16 +303,18 @@ export default function EditorPage() {
           <Button
             variant="ghost"
             size="icon"
-            disabled
-            title="Undo (Ctrl+Z) — available in WEB-3"
+            disabled={!canUndo(history)}
+            onClick={handleUndo}
+            title="Undo (Ctrl+Z)"
           >
             <Undo2 size={15} strokeWidth={1.75} />
           </Button>
           <Button
             variant="ghost"
             size="icon"
-            disabled
-            title="Redo (Ctrl+Y) — available in WEB-3"
+            disabled={!canRedo(history)}
+            onClick={handleRedo}
+            title="Redo (Ctrl+Y)"
           >
             <Redo2 size={15} strokeWidth={1.75} />
           </Button>
@@ -144,23 +323,22 @@ export default function EditorPage() {
         {/* Right Actions */}
         <div className="flex items-center gap-2">
           <Button
-            variant="secondary"
-            size="compact"
-            disabled
-            title="Save project — available in WEB-5"
-          >
-            <Save size={14} strokeWidth={1.75} />
-            Save
-          </Button>
-          <Button
-            variant="primary"
-            size="compact"
-            disabled
-            title="FFmpeg MP4 Export — available in WEB-4"
-          >
-            <Download size={14} strokeWidth={1.75} />
-            Export
-          </Button>
+  variant="primary"
+  size="compact"
+  disabled={activeProject.clips.length === 0}
+  onClick={() => {
+    setIsPlaying(false);
+    setIsExportOpen(true);
+  }}
+  title={
+    activeProject.clips.length === 0
+      ? 'Add at least one clip to the timeline to export'
+      : 'Export sequence as MP4'
+  }
+>
+  <Download size={14} strokeWidth={1.75} />
+  Export
+</Button>
         </div>
       </header>
 
@@ -207,10 +385,14 @@ export default function EditorPage() {
           >
             {activeRailItem.id === 'media' ? (
               <MediaBin
-                assets={assets}
+                assets={assetsList}
                 activeAssetId={activeAssetId}
-                onSelectAsset={setActiveAssetId}
+                onSelectAsset={(id) => {
+                  setActiveAssetId(id);
+                  setSelectedClipId(null);
+                }}
                 onAssetAdded={handleAssetAdded}
+                onAddToTimeline={handleAddToTimeline}
               />
             ) : (
               <div className="p-4 h-full flex flex-col items-center justify-center text-center gap-2">
@@ -223,7 +405,7 @@ export default function EditorPage() {
                   {activeRailItem.id === 'captions' &&
                     'faster-whisper transcripts and editable subtitle segments arrive in WEB-6.'}
                   {activeRailItem.id === 'audio' &&
-                    'Track levels and audio controls will connect to the timeline in WEB-3.'}
+                    'Linked source audio appears on A1. Volume & mixing controls expand in later phases.'}
                 </p>
               </div>
             )}
@@ -231,7 +413,14 @@ export default function EditorPage() {
         )}
 
         {/* Center Video Preview Viewport */}
-        <VideoPreview asset={activeAsset} />
+        <VideoPreview
+          project={activeProject}
+          fallbackAsset={activeAsset}
+          timelineTime={timelineTime}
+          isPlaying={isPlaying}
+          onTimeChange={setTimelineTime}
+          onPlayStateChange={setIsPlaying}
+        />
 
         {/* Right Inspector Panel (272px) */}
         <Panel
@@ -245,190 +434,51 @@ export default function EditorPage() {
           }
           className="w-68 shrink-0"
         >
-          {activeAsset ? (
-            <div className="p-3 flex flex-col gap-3">
-              <div>
-                <div className="text-[10px] font-mono uppercase text-text-muted mb-1">
-                  Source Media (FFprobe)
-                </div>
-                <MetadataRow label="File" value={activeAsset.name} />
-                <MetadataRow
-                  label="Duration"
-                  value={`${formatDuration(activeAsset.duration)} (${activeAsset.duration}s)`}
-                />
-                <MetadataRow
-                  label="Resolution"
-                  value={`${activeAsset.width} × ${activeAsset.height}`}
-                />
-                <MetadataRow
-                  label="Aspect"
-                  value={formatAspectRatio(activeAsset.width, activeAsset.height)}
-                />
-                <MetadataRow
-                  label="Frame Rate"
-                  value={activeAsset.fps ? `${activeAsset.fps} fps` : '—'}
-                />
-                <MetadataRow
-                  label="Video Codec"
-                  value={activeAsset.videoCodec.toUpperCase()}
-                />
-                <MetadataRow
-                  label="Audio"
-                  value={
-                    activeAsset.hasAudio
-                      ? (activeAsset.audioCodec || 'yes').toUpperCase()
-                      : 'None'
-                  }
-                />
-                <MetadataRow
-                  label="Bitrate"
-                  value={formatBitrate(activeAsset.bitrate)}
-                />
-                <MetadataRow
-                  label="File Size"
-                  value={formatFileSize(activeAsset.sizeBytes)}
-                />
-              </div>
-            </div>
-          ) : (
-            <div className="p-4 h-full flex flex-col items-center justify-center text-center gap-1.5">
-              <p className="text-[12px] font-medium text-text-secondary">
-                Nothing selected
-              </p>
-              <p className="text-[11px] text-text-muted max-w-[190px]">
-                Import or select a source video to inspect its FFprobe metadata.
-              </p>
-            </div>
-          )}
+          <ClipInspector
+            selectedClip={selectedClip}
+            selectedIndex={selectedIndex}
+            totalClips={activeProject.clips.length}
+            sourceAsset={
+              selectedClip
+                ? activeProject.assets[selectedClip.assetId]
+                : activeAsset
+            }
+            timelineTime={timelineTime}
+            onUpdateTitle={handleUpdateClipTitle}
+            onTrimClip={handleTrimClip}
+            onReorderClip={handleReorderClip}
+            onDeleteClip={handleDeleteClip}
+          />
         </Panel>
       </div>
 
-      {/* 3. Bottom Multi-Track Timeline Frame (~34% height) */}
-      <section className="h-[34%] min-h-[210px] shrink-0 bg-base flex flex-col">
-        {/* Timeline Toolbar (32px) */}
-        <div className="h-8 shrink-0 bg-elevated border-b border-border-subtle px-3 flex items-center justify-between">
-          <div className="flex items-center gap-1">
-            <Button
-              variant={activeTool === 'select' ? 'toggleActive' : 'ghost'}
-              size="compact"
-              onClick={() => setActiveTool('select')}
-              title="Select Tool (V)"
-            >
-              <MousePointer2 size={13} strokeWidth={1.75} />
-              Select
-            </Button>
-            <Button
-              variant={activeTool === 'split' ? 'toggleActive' : 'ghost'}
-              size="compact"
-              onClick={() => setActiveTool('split')}
-              title="Razor / Split Tool (B)"
-            >
-              <Scissors size={13} strokeWidth={1.75} />
-              Split
-            </Button>
-
-            <span className="h-4 w-px bg-border-default mx-1" />
-
-            <Button
-              variant={snapEnabled ? 'toggleActive' : 'ghost'}
-              size="compact"
-              onClick={() => setSnapEnabled((s) => !s)}
-              title="Toggle timeline snapping (N)"
-            >
-              <Magnet size={13} strokeWidth={1.75} />
-              Snap
-            </Button>
-          </div>
-
-          {/* Zoom Controls */}
-          <div className="flex items-center gap-2">
-            <Button
-              variant="ghost"
-              size="icon"
-              onClick={() => setZoom((z) => Math.max(50, z - 25))}
-              title="Zoom out timeline"
-            >
-              <ZoomOut size={14} strokeWidth={1.75} />
-            </Button>
-            <input
-              type="range"
-              min="50"
-              max="200"
-              step="25"
-              value={zoom}
-              onChange={(e) => setZoom(Number(e.target.value))}
-              aria-label="Timeline zoom"
-              className="w-24 accent-accent cursor-pointer"
-            />
-            <Button
-              variant="ghost"
-              size="icon"
-              onClick={() => setZoom((z) => Math.min(200, z + 25))}
-              title="Zoom in timeline"
-            >
-              <ZoomIn size={14} strokeWidth={1.75} />
-            </Button>
-            <span className="tabular-timecode text-[11px] text-text-secondary w-9 text-right">
-              {zoom}%
-            </span>
-          </div>
-        </div>
-
-        {/* Timeline Body */}
-        <div className="flex-1 min-h-0 flex overflow-hidden">
-          <div className="w-20 shrink-0 bg-elevated border-r border-border-subtle flex flex-col">
-            <div className="h-6 border-b border-border-subtle px-2 flex items-center text-[10px] font-mono text-text-muted">
-              TRACKS
-            </div>
-            {TRACKS.map((track) => (
-              <div
-                key={track.id}
-                className={`${track.height} border-b border-border-subtle px-2 flex items-center justify-between`}
-              >
-                <span
-                  className={`text-[11px] font-mono font-medium px-1.5 py-0.5 rounded-[3px] border ${track.badgeClass}`}
-                >
-                  {track.label}
-                </span>
-              </div>
-            ))}
-          </div>
-
-          <div className="flex-1 min-w-0 relative overflow-x-auto bg-base">
-            <div
-              className="pointer-events-none absolute top-0 bottom-0 left-12 z-10 flex flex-col items-center"
-              aria-hidden="true"
-            >
-              <div className="w-2.5 h-2.5 bg-accent rounded-b-[2px]" />
-              <div className="w-px flex-1 bg-accent" />
-            </div>
-
-            <div className="h-6 border-b border-border-subtle flex items-end select-none">
-              {Array.from({ length: tickCount }).map((_, idx) => (
-                <div
-                  key={idx}
-                  className="shrink-0 w-24 border-l border-border-subtle pl-1.5 pb-0.5 tabular-timecode text-[10px] text-text-muted"
-                >
-                  00:{String(idx * 5).padStart(2, '0')}
-                </div>
-              ))}
-            </div>
-
-            {TRACKS.map((track) => (
-              <div
-                key={track.id}
-                className={`${track.height} border-b border-border-subtle flex items-center px-16`}
-              >
-                {track.id === 'V1' && (
-                  <span className="text-[11px] text-text-muted select-none">
-                    Timeline clips will render here in WEB-3
-                  </span>
-                )}
-              </div>
-            ))}
-          </div>
-        </div>
-      </section>
+      {/* 3. Bottom Interactive Multi-Track Timeline */}
+      <Timeline
+        project={activeProject}
+        timelineTime={timelineTime}
+        selectedClipId={selectedClipId}
+        activeTool={activeTool}
+        snapEnabled={snapEnabled}
+        zoom={zoom}
+        onSelectTool={setActiveTool}
+        onToggleSnap={() => setSnapEnabled((s) => !s)}
+        onZoomChange={setZoom}
+        onSeek={(nextTime) => {
+          setIsPlaying(false);
+          setTimelineTime(nextTime);
+        }}
+        onSelectClip={setSelectedClipId}
+        onSplitAtTime={handleSplitAtTime}
+        onTrimPreview={handleTrimPreview}
+        onTrimCommit={handleTrimCommit}
+        onReorderClip={handleReorderClip}
+        onDeleteClip={handleDeleteClip}
+      />
+      <ExportModal
+  project={activeProject}
+  isOpen={isExportOpen}
+  onClose={() => setIsExportOpen(false)}
+/>
     </div>
   );
 }

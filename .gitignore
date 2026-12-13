@@ -22,3 +22,6 @@ apps/api/uploads/*
 
 # Markdown files
 *.md
+
+apps/api/exports/*
+!apps/api/exports/.gitkeep

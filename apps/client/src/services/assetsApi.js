@@ -73,3 +73,12 @@ export function uploadVideoAsset(file, { onProgress } = {}) {
     xhr.send(formData);
   });
 }
+
+export async function fetchAssets() {
+  const res = await fetch(`${API_BASE_URL}/assets`);
+  if (!res.ok) {
+    throw new Error(`Failed to load media library (status ${res.status}).`);
+  }
+  const payload = await res.json();
+  return Array.isArray(payload.assets) ? payload.assets : [];
+}

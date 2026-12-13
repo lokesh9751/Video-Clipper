@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Film,
   Loader2,
+  Plus,
   Upload,
   X,
 } from 'lucide-react';
@@ -15,7 +16,13 @@ import {
 } from '@/services/assetsApi';
 import { formatDuration, formatFileSize } from '@/utils/formatters';
 
-export function MediaBin({ assets, activeAssetId, onSelectAsset, onAssetAdded }) {
+export function MediaBin({
+  assets,
+  activeAssetId,
+  onSelectAsset,
+  onAssetAdded,
+  onAddToTimeline,
+}) {
   const inputRef = useRef(null);
   const [isDragging, setIsDragging] = useState(false);
   const [uploadState, setUploadState] = useState({
@@ -66,7 +73,6 @@ export function MediaBin({ assets, activeAssetId, onSelectAsset, onAssetAdded })
 
   return (
     <div className="p-3 flex flex-col gap-3 h-full">
-      {/* Hidden File Input */}
       <input
         ref={inputRef}
         type="file"
@@ -75,7 +81,7 @@ export function MediaBin({ assets, activeAssetId, onSelectAsset, onAssetAdded })
         className="hidden"
       />
 
-      {/* Compact Dropzone / Import Trigger */}
+      {/* Compact Dropzone */}
       <div
         onDragOver={(e) => {
           e.preventDefault();
@@ -165,11 +171,18 @@ export function MediaBin({ assets, activeAssetId, onSelectAsset, onAssetAdded })
           assets.map((asset) => {
             const isSelected = asset.assetId === activeAssetId;
             return (
-              <button
+              <div
                 key={asset.assetId}
-                type="button"
                 onClick={() => onSelectAsset(asset.assetId)}
-                className={`w-full text-left rounded-[4px] border p-2 flex flex-col gap-1 transition-colors duration-100 ${
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelectAsset(asset.assetId);
+                  }
+                }}
+                className={`w-full text-left rounded-[4px] border p-2 flex flex-col gap-1.5 cursor-pointer transition-colors duration-100 ${
                   isSelected
                     ? 'bg-active border-accent'
                     : 'bg-elevated border-border-subtle hover:border-border-strong'
@@ -181,7 +194,9 @@ export function MediaBin({ assets, activeAssetId, onSelectAsset, onAssetAdded })
                       size={13}
                       strokeWidth={1.75}
                       className={
-                        isSelected ? 'text-accent shrink-0' : 'text-text-secondary shrink-0'
+                        isSelected
+                          ? 'text-accent shrink-0'
+                          : 'text-text-secondary shrink-0'
                       }
                     />
                     <span className="text-[12px] font-medium text-text-primary truncate">
@@ -195,6 +210,7 @@ export function MediaBin({ assets, activeAssetId, onSelectAsset, onAssetAdded })
                     title="FFprobe metadata verified"
                   />
                 </div>
+
                 <div className="flex items-center justify-between text-[10px] font-mono text-text-secondary">
                   <span>
                     {asset.width}&times;{asset.height}
@@ -204,7 +220,20 @@ export function MediaBin({ assets, activeAssetId, onSelectAsset, onAssetAdded })
                     {formatDuration(asset.duration)} · {formatFileSize(asset.sizeBytes)}
                   </span>
                 </div>
-              </button>
+
+                <Button
+                  variant="secondary"
+                  size="compact"
+                  className="w-full h-6 text-[11px]"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onAddToTimeline(asset);
+                  }}
+                >
+                  <Plus size={12} strokeWidth={1.75} />
+                  Add to Timeline
+                </Button>
+              </div>
             );
           })
         )}

@@ -16,8 +16,11 @@ const ALLOWED_MIME_TYPES = new Set([
   'video/quicktime',
   'video/webm',
   'video/x-matroska',
-  'application/octet-stream', // fallback for some Windows browsers on .mkv/.mov
+  'application/octet-stream',
 ]);
+
+// Cache probed metadata by filename so GET /assets stays fast
+const assetCache = new Map();
 
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
@@ -44,6 +47,56 @@ const upload = multer({
   },
 });
 
+router.get('/', async (_req, res) => {
+  try {
+    const entries = await fs.readdir(UPLOADS_DIR, { withFileTypes: true });
+    const videoFiles = entries.filter(
+      (entry) =>
+        entry.isFile() &&
+        ALLOWED_EXTENSIONS.has(path.extname(entry.name).toLowerCase())
+    );
+
+    const assets = [];
+    for (const entry of videoFiles) {
+      const filename = entry.name;
+      const fullPath = path.join(UPLOADS_DIR, filename);
+
+      if (assetCache.has(filename)) {
+        assets.push(assetCache.get(filename));
+        continue;
+      }
+
+      try {
+        const [stat, metadata] = await Promise.all([
+          fs.stat(fullPath),
+          probeMedia(fullPath),
+        ]);
+        const asset = {
+          assetId: path.parse(filename).name,
+          name: filename,
+          filename,
+          mimeType: 'video/mp4',
+          url: `/uploads/${filename}`,
+          ...metadata,
+          sizeBytes: metadata.sizeBytes ?? stat.size,
+          uploadedAt: stat.mtime.toISOString(),
+        };
+        assetCache.set(filename, asset);
+        assets.push(asset);
+      } catch {
+        // Skip unreadable or partially written files
+      }
+    }
+
+    assets.sort((a, b) => b.uploadedAt.localeCompare(a.uploadedAt));
+    return res.json({ assets });
+  } catch (err) {
+    return res.status(500).json({
+      error: err.message || 'Failed to read uploaded media.',
+    });
+  }
+});
+
 router.post('/upload', (req, res) => {
   upload.single('video')(req, res, async (uploadErr) => {
     if (uploadErr) {
@@ -63,20 +116,20 @@ router.post('/upload', (req, res) => {
       const metadata = await probeMedia(req.file.path);
       const assetId = path.parse(req.file.filename).name;
 
-      return res.status(201).json({
-        asset: {
-          assetId,
-          name: req.file.originalname,
-          filename: req.file.filename,
-          mimeType: req.file.mimetype,
-          url: `/uploads/${req.file.filename}`,
-          ...metadata,
-          sizeBytes: metadata.sizeBytes ?? req.file.size,
-          uploadedAt: new Date().toISOString(),
-        },
-      });
+      const asset = {
+        assetId,
+        name: req.file.originalname,
+        filename: req.file.filename,
+        mimeType: req.file.mimetype,
+        url: `/uploads/${req.file.filename}`,
+        ...metadata,
+        sizeBytes: metadata.sizeBytes ?? req.file.size,
+        uploadedAt: new Date().toISOString(),
+      };
+
+      assetCache.set(asset.filename, asset);
+      return res.status(201).json({ asset });
     } catch (probeErr) {
-      // Remove invalid/corrupt file so uploads/ stays clean
       await fs.unlink(req.file.path).catch(() => {});
       return res.status(422).json({
         error: probeErr.message || 'Could not extract video metadata.',

@@ -1,0 +1,14 @@
+{
+  "name": "ai-video-clipper",
+  "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev:client": "npm run dev --workspace=apps/client",
+    "dev:api": "npm run dev --workspace=apps/api",
+    "build:client": "npm run build --workspace=apps/client",
+    "lint:client": "npm run lint --workspace=apps/client"
+  }
+}

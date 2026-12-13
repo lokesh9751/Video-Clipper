@@ -1,0 +1,75 @@
+const API_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000/api/v1';
+
+const API_ORIGIN = API_BASE_URL.replace(/\/api\/v1\/?$/, '');
+
+export const ALLOWED_EXTENSIONS = ['.mp4', '.mov', '.webm', '.mkv'];
+export const MAX_FILE_SIZE_BYTES = 500 * 1024 * 1024; // 500 MB
+
+export function resolveMediaUrl(relativePath) {
+  if (!relativePath) return '';
+  if (/^https?:\/\//i.test(relativePath)) return relativePath;
+  return `${API_ORIGIN}${relativePath}`;
+}
+
+export function validateVideoFile(file) {
+  if (!file) return 'No file selected.';
+  const lowerName = file.name.toLowerCase();
+  const hasValidExt = ALLOWED_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
+  if (!hasValidExt) {
+    return `Unsupported file type. Allowed formats: ${ALLOWED_EXTENSIONS.join(', ').toUpperCase()}.`;
+  }
+  if (file.size > MAX_FILE_SIZE_BYTES) {
+    return 'File exceeds the 500 MB development upload limit.';
+  }
+  if (file.size === 0) {
+    return 'Selected file is empty.';
+  }
+  return null;
+}
+
+export function uploadVideoAsset(file, { onProgress } = {}) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const formData = new FormData();
+    formData.append('video', file);
+
+    xhr.open('POST', `${API_BASE_URL}/assets/upload`);
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && typeof onProgress === 'function') {
+        const percent = Math.round((event.loaded / event.total) * 100);
+        onProgress(percent);
+      }
+    };
+
+    xhr.onload = () => {
+      let payload = null;
+      try {
+        payload = JSON.parse(xhr.responseText);
+      } catch {
+        payload = null;
+      }
+
+      if (xhr.status >= 200 && xhr.status < 300 && payload?.asset) {
+        resolve(payload.asset);
+      } else {
+        reject(
+          new Error(
+            payload?.error || `Upload failed with status ${xhr.status}.`
+          )
+        );
+      }
+    };
+
+    xhr.onerror = () => {
+      reject(
+        new Error(
+          'Could not reach the API server. Confirm `npm run dev:api` is running on port 4000.'
+        )
+      );
+    };
+
+    xhr.send(formData);
+  });
+}

@@ -1,0 +1,87 @@
+@import "tailwindcss";
+
+@theme {
+  /* Surfaces */
+  --color-canvas: #0B0C10;
+  --color-base: #111217;
+  --color-elevated: #181A22;
+  --color-interactive: #21242E;
+  --color-active: #2A2E3B;
+
+  /* Borders */
+  --color-border-subtle: #222530;
+  --color-border-default: #2E3240;
+  --color-border-strong: #414759;
+
+  /* Text */
+  --color-text-primary: #DFE5EB;
+  --color-text-secondary: #9AA3B2;
+  --color-text-muted: #636B7C;
+
+  /* Brand Accent (Racing Red - selective use only) */
+  --color-accent: #EF233C;
+  --color-accent-hover: #D91E36;
+  --color-accent-subtle: rgba(239, 35, 60, 0.14);
+
+  /* Functional Status */
+  --color-status-success: #2FA36B;
+  --color-status-warning: #D99B26;
+  --color-status-error: #E5484D;
+
+  /* Timeline Tracks */
+  --color-track-video: #243447;
+  --color-track-video-border: #3A5472;
+  --color-track-audio: #1E3831;
+  --color-track-audio-border: #2F5E52;
+  --color-track-caption: #332B42;
+  --color-track-caption-border: #52446B;
+  --color-origin-ai: #C98A2E;
+
+  /* Typography */
+  --font-sans: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, Consolas, monospace;
+
+  /* Floating Overlay Shadow */
+  --shadow-overlay: 0 8px 24px rgba(0, 0, 0, 0.55);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    background-color: var(--color-canvas);
+    color: var(--color-text-primary);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    line-height: 1.3;
+  }
+
+  /* Accessible focus ring across all controls */
+  :focus-visible {
+    outline: 2px solid var(--color-text-primary);
+    outline-offset: 1px;
+  }
+
+  /* Compact NLE scrollbars */
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: var(--color-base);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--color-border-default);
+    border-radius: 4px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--color-border-strong);
+  }
+}
+
+.tabular-timecode {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}

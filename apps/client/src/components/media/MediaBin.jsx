@@ -1,0 +1,214 @@
+import { useRef, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Film,
+  Loader2,
+  Upload,
+  X,
+} from 'lucide-react';
+import { Button } from '@/components/common/Button';
+import {
+  ALLOWED_EXTENSIONS,
+  uploadVideoAsset,
+  validateVideoFile,
+} from '@/services/assetsApi';
+import { formatDuration, formatFileSize } from '@/utils/formatters';
+
+export function MediaBin({ assets, activeAssetId, onSelectAsset, onAssetAdded }) {
+  const inputRef = useRef(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [uploadState, setUploadState] = useState({
+    uploading: false,
+    progress: 0,
+    fileName: '',
+  });
+  const [error, setError] = useState(null);
+
+  const handleFile = async (file) => {
+    if (!file || uploadState.uploading) return;
+
+    const validationError = validateVideoFile(file);
+    if (validationError) {
+      setError(validationError);
+      return;
+    }
+
+    setError(null);
+    setUploadState({ uploading: true, progress: 0, fileName: file.name });
+
+    try {
+      const asset = await uploadVideoAsset(file, {
+        onProgress: (percent) => {
+          setUploadState((prev) => ({ ...prev, progress: percent }));
+        },
+      });
+      onAssetAdded(asset);
+    } catch (err) {
+      setError(err.message || 'Video import failed.');
+    } finally {
+      setUploadState({ uploading: false, progress: 0, fileName: '' });
+      if (inputRef.current) inputRef.current.value = '';
+    }
+  };
+
+  const handleInputChange = (e) => {
+    const file = e.target.files?.[0];
+    if (file) handleFile(file);
+  };
+
+  const handleDrop = (e) => {
+    e.preventDefault();
+    setIsDragging(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file) handleFile(file);
+  };
+
+  return (
+    <div className="p-3 flex flex-col gap-3 h-full">
+      {/* Hidden File Input */}
+      <input
+        ref={inputRef}
+        type="file"
+        accept={ALLOWED_EXTENSIONS.join(',')}
+        onChange={handleInputChange}
+        className="hidden"
+      />
+
+      {/* Compact Dropzone / Import Trigger */}
+      <div
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (!uploadState.uploading) setIsDragging(true);
+        }}
+        onDragLeave={() => setIsDragging(false)}
+        onDrop={handleDrop}
+        className={`rounded-[4px] border border-dashed p-3 flex flex-col items-center text-center gap-2 transition-colors duration-100 ${
+          isDragging
+            ? 'border-accent bg-accent-subtle'
+            : 'border-border-default bg-elevated/50 hover:border-border-strong'
+        }`}
+      >
+        <Upload size={16} strokeWidth={1.75} className="text-text-secondary" />
+        <div className="text-[11px] text-text-secondary">
+          Drop video here or browse
+        </div>
+        <Button
+          variant="secondary"
+          size="compact"
+          disabled={uploadState.uploading}
+          onClick={() => inputRef.current?.click()}
+        >
+          Import Media
+        </Button>
+        <div className="text-[10px] font-mono text-text-muted">
+          MP4, MOV, WebM, MKV &middot; max 500 MB
+        </div>
+      </div>
+
+      {/* Upload & FFprobe Progress */}
+      {uploadState.uploading && (
+        <div className="rounded-[4px] border border-border-default bg-elevated p-2.5 flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="flex items-center gap-1.5 text-text-primary truncate">
+              <Loader2 size={12} className="animate-spin text-accent shrink-0" />
+              <span className="truncate">{uploadState.fileName}</span>
+            </span>
+            <span className="tabular-timecode text-text-secondary shrink-0">
+              {uploadState.progress < 100 ? `${uploadState.progress}%` : 'Probing'}
+            </span>
+          </div>
+          <div className="h-1 w-full bg-base rounded-full overflow-hidden">
+            <div
+              className="h-full bg-accent transition-all duration-150"
+              style={{ width: `${uploadState.progress}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Error Banner */}
+      {error && (
+        <div
+          role="alert"
+          className="rounded-[4px] border border-status-error/60 bg-elevated p-2.5 flex items-start gap-2 text-[11px] text-text-primary"
+        >
+          <AlertCircle
+            size={14}
+            strokeWidth={1.75}
+            className="text-status-error shrink-0 mt-0.5"
+          />
+          <span className="flex-1 leading-snug">{error}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            aria-label="Dismiss error"
+            className="text-text-muted hover:text-text-primary"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
+      {/* Imported Media List */}
+      <div className="flex-1 min-h-0 flex flex-col gap-1.5 overflow-y-auto">
+        <div className="flex items-center justify-between text-[10px] font-mono uppercase text-text-muted px-0.5">
+          <span>Source Bin</span>
+          <span>{assets.length}</span>
+        </div>
+
+        {assets.length === 0 ? (
+          <div className="flex-1 flex flex-col items-center justify-center text-center text-[11px] text-text-muted px-2">
+            No source footage imported yet.
+          </div>
+        ) : (
+          assets.map((asset) => {
+            const isSelected = asset.assetId === activeAssetId;
+            return (
+              <button
+                key={asset.assetId}
+                type="button"
+                onClick={() => onSelectAsset(asset.assetId)}
+                className={`w-full text-left rounded-[4px] border p-2 flex flex-col gap-1 transition-colors duration-100 ${
+                  isSelected
+                    ? 'bg-active border-accent'
+                    : 'bg-elevated border-border-subtle hover:border-border-strong'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="flex items-center gap-1.5 min-w-0">
+                    <Film
+                      size={13}
+                      strokeWidth={1.75}
+                      className={
+                        isSelected ? 'text-accent shrink-0' : 'text-text-secondary shrink-0'
+                      }
+                    />
+                    <span className="text-[12px] font-medium text-text-primary truncate">
+                      {asset.name}
+                    </span>
+                  </span>
+                  <CheckCircle2
+                    size={12}
+                    strokeWidth={1.75}
+                    className="text-status-success shrink-0"
+                    title="FFprobe metadata verified"
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[10px] font-mono text-text-secondary">
+                  <span>
+                    {asset.width}&times;{asset.height}
+                    {asset.fps ? ` · ${asset.fps}fps` : ''}
+                  </span>
+                  <span className="tabular-timecode">
+                    {formatDuration(asset.duration)} · {formatFileSize(asset.sizeBytes)}
+                  </span>
+                </div>
+              </button>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+}

@@ -4,6 +4,7 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import crypto from 'node:crypto';
 import { probeMedia } from '../services/ffprobe.js';
+import { pool } from '../database/db.js';
 
 const router = Router();
 
@@ -18,9 +19,6 @@ const ALLOWED_MIME_TYPES = new Set([
   'video/x-matroska',
   'application/octet-stream',
 ]);
-
-// Cache probed metadata by filename so GET /assets stays fast
-const assetCache = new Map();
 
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
@@ -47,52 +45,92 @@ const upload = multer({
   },
 });
 
+function mapAssetRow(row) {
+  return {
+    assetId: row.asset_id,
+    name: row.name,
+    filename: row.filename,
+    mimeType: row.mime_type,
+    url: row.url,
+    duration: row.duration,
+    width: row.width,
+    height: row.height,
+    fps: row.fps,
+    videoCodec: row.video_codec,
+    audioCodec: row.audio_codec,
+    hasAudio: Boolean(row.has_audio),
+    bitrate: row.bitrate,
+    sizeBytes: row.size_bytes,
+    formatName: row.format_name,
+    uploadedAt: row.uploaded_at,
+  };
+}
+
+async function saveAssetToDb(asset) {
+  await pool.query(
+    `INSERT IGNORE INTO assets (
+      asset_id, name, filename, mime_type, url, duration, width, height, fps,
+      video_codec, audio_codec, has_audio, bitrate, size_bytes, format_name
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      asset.assetId,
+      asset.name,
+      asset.filename,
+      asset.mimeType,
+      asset.url,
+      asset.duration,
+      asset.width,
+      asset.height,
+      asset.fps,
+      asset.videoCodec,
+      asset.audioCodec,
+      asset.hasAudio ? 1 : 0,
+      asset.bitrate,
+      asset.sizeBytes,
+      asset.formatName,
+    ]
+  );
+}
+
 router.get('/', async (_req, res) => {
   try {
+    // Sync any pre-existing files in uploads/ that predate MySQL
     const entries = await fs.readdir(UPLOADS_DIR, { withFileTypes: true });
-    const videoFiles = entries.filter(
-      (entry) =>
-        entry.isFile() &&
-        ALLOWED_EXTENSIONS.has(path.extname(entry.name).toLowerCase())
-    );
+    const [existingRows] = await pool.query('SELECT filename FROM assets');
+    const knownFilenames = new Set(existingRows.map((r) => r.filename));
 
-    const assets = [];
-    for (const entry of videoFiles) {
-      const filename = entry.name;
-      const fullPath = path.join(UPLOADS_DIR, filename);
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      if (!ALLOWED_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) continue;
+      if (knownFilenames.has(entry.name)) continue;
 
-      if (assetCache.has(filename)) {
-        assets.push(assetCache.get(filename));
-        continue;
-      }
-
+      const fullPath = path.join(UPLOADS_DIR, entry.name);
       try {
         const [stat, metadata] = await Promise.all([
           fs.stat(fullPath),
           probeMedia(fullPath),
         ]);
-        const asset = {
-          assetId: path.parse(filename).name,
-          name: filename,
-          filename,
+        await saveAssetToDb({
+          assetId: path.parse(entry.name).name,
+          name: entry.name,
+          filename: entry.name,
           mimeType: 'video/mp4',
-          url: `/uploads/${filename}`,
+          url: `/uploads/${entry.name}`,
           ...metadata,
           sizeBytes: metadata.sizeBytes ?? stat.size,
-          uploadedAt: stat.mtime.toISOString(),
-        };
-        assetCache.set(filename, asset);
-        assets.push(asset);
+        });
       } catch {
-        // Skip unreadable or partially written files
+        // Skip unreadable files
       }
     }
 
-    assets.sort((a, b) => b.uploadedAt.localeCompare(a.uploadedAt));
-    return res.json({ assets });
+    const [rows] = await pool.query(
+      'SELECT * FROM assets ORDER BY uploaded_at DESC'
+    );
+    return res.json({ assets: rows.map(mapAssetRow) });
   } catch (err) {
     return res.status(500).json({
-      error: err.message || 'Failed to read uploaded media.',
+      error: err.message || 'Failed to load media library.',
     });
   }
 });
@@ -127,7 +165,7 @@ router.post('/upload', (req, res) => {
         uploadedAt: new Date().toISOString(),
       };
 
-      assetCache.set(asset.filename, asset);
+      await saveAssetToDb(asset);
       return res.status(201).json({ asset });
     } catch (probeErr) {
       await fs.unlink(req.file.path).catch(() => {});

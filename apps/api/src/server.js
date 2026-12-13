@@ -1,10 +1,13 @@
-import 'dotenv/config';
-import express from 'express';
-import cors from 'cors';
+import './loadEnv.js';
 import path from 'node:path';
 import fs from 'node:fs';
+import express from 'express';
+import cors from 'cors';
+
 import assetsRouter from './routes/assets.js';
 import exportsRouter from './routes/exports.js';
+import projectsRouter from './routes/projects.js';
+import { checkDbAvailable, initDatabase } from './database/db.js';
 import { checkFfprobeAvailable } from './services/ffprobe.js';
 import { checkFfmpegAvailable } from './services/exportManager.js';
 
@@ -17,24 +20,39 @@ fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
 app.use(cors({ origin: CLIENT_ORIGIN }));
 app.use(express.json({ limit: '5mb' }));
-
 app.use('/uploads', express.static(UPLOADS_DIR));
 
 app.get('/api/v1/health', async (_req, res) => {
-  const [ffprobe, ffmpeg] = await Promise.all([
+  const [ffprobe, ffmpeg, database] = await Promise.all([
     checkFfprobeAvailable(),
     checkFfmpegAvailable(),
+    checkDbAvailable(),
   ]);
+
+  const allOk = ffprobe.available && ffmpeg.available && database.available;
   res.json({
-    status: ffprobe.available && ffmpeg.available ? 'ok' : 'degraded',
+    status: allOk ? 'ok' : 'degraded',
+    database,
     ffprobe,
     ffmpeg,
   });
 });
 
+app.use('/api/v1/projects', projectsRouter);
 app.use('/api/v1/assets', assetsRouter);
 app.use('/api/v1/exports', exportsRouter);
 
-app.listen(PORT, () => {
-  console.log(`API server listening on http://localhost:${PORT}`);
-});
+async function start() {
+  try {
+    await initDatabase();
+    console.log('MySQL schema verified.');
+  } catch (err) {
+    console.error('MySQL initialization failed:', err.message);
+  }
+
+  app.listen(PORT, () => {
+    console.log(`API server listening on http://localhost:${PORT}`);
+  });
+}
+
+start();

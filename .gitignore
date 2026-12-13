@@ -5,3 +5,5 @@ dist/
 *.log
 .DS_Store
 Thumbs.db
+AI_VIDEO_CLIPPER_CONTEXT.md
+docs/DESIGN_SYSTEM.md

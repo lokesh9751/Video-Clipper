@@ -3,12 +3,14 @@ import {
   AlertCircle,
   CheckCircle2,
   Film,
+  Link2,
   Loader2,
   Plus,
   Upload,
   X,
 } from 'lucide-react';
 import { Button } from '@/components/common/Button';
+import { ImportUrlModal } from '@/components/media/ImportUrlModal';
 import {
   ALLOWED_EXTENSIONS,
   uploadVideoAsset,
@@ -32,6 +34,7 @@ export function MediaBin({
     fileName: '',
   });
   const [error, setError] = useState(null);
+  const [isUrlModalOpen, setIsUrlModalOpen] = useState(false);
 
   const handleFile = async (file) => {
     if (!file || uploadState.uploading) return;
@@ -50,14 +53,13 @@ export function MediaBin({
         projectId,
         onProgress: (percent) => {
           setUploadState((prev) => ({ ...prev, progress: percent }));
-          console.log(`Upload progress: ${percent}%`);
         },
       });
       onAssetAdded(asset);
       return asset;
-    } catch (error) {
-      setError(error.message || 'Video import failed.');
-      console.error("Failed to upload video asset:", error);
+    } catch (err) {
+      setError(err.message || 'Video import failed.');
+      console.error('Failed to upload video asset:', err);
     } finally {
       setUploadState({ uploading: false, progress: 0, fileName: '' });
       if (inputRef.current) inputRef.current.value = '';
@@ -102,16 +104,30 @@ export function MediaBin({
       >
         <Upload size={16} strokeWidth={1.75} className="text-text-secondary" />
         <div className="text-[11px] text-text-secondary">
-          Drop video here or browse
+          Drop video here, browse, or paste a link
         </div>
-        <Button
-          variant="secondary"
-          size="compact"
-          disabled={uploadState.uploading}
-          onClick={() => inputRef.current?.click()}
-        >
-          Import Media
-        </Button>
+        <div className="flex items-center gap-1.5 w-full">
+          <Button
+            variant="secondary"
+            size="compact"
+            className="flex-1 justify-center"
+            disabled={uploadState.uploading}
+            onClick={() => inputRef.current?.click()}
+          >
+            Import Media
+          </Button>
+          <Button
+            variant="secondary"
+            size="compact"
+            className="flex-1 justify-center"
+            disabled={uploadState.uploading}
+            onClick={() => setIsUrlModalOpen(true)}
+            title="Import video from YouTube, Twitch, Kick, or URL"
+          >
+            <Link2 size={13} strokeWidth={1.75} />
+            Import URL
+          </Button>
+        </div>
         <div className="text-[10px] font-mono text-text-muted">
           MP4, MOV, WebM, MKV &middot; max 500 MB
         </div>
@@ -217,14 +233,14 @@ export function MediaBin({
                 </div>
 
                 <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-text-secondary">
-  <span className="whitespace-nowrap">
-    {asset.width}&times;{asset.height}
-    {asset.fps ? ` · ${Math.round(asset.fps)}fps` : ''}
-  </span>
-  <span className="tabular-timecode whitespace-nowrap text-text-muted">
-    {formatDuration(asset.duration)} · {formatFileSize(asset.sizeBytes)}
-  </span>
-</div>
+                  <span className="whitespace-nowrap">
+                    {asset.width}&times;{asset.height}
+                    {asset.fps ? ` · ${Math.round(asset.fps)}fps` : ''}
+                  </span>
+                  <span className="tabular-timecode whitespace-nowrap text-text-muted">
+                    {formatDuration(asset.duration)} · {formatFileSize(asset.sizeBytes)}
+                  </span>
+                </div>
 
                 <Button
                   variant="secondary"
@@ -243,6 +259,19 @@ export function MediaBin({
           })
         )}
       </div>
+
+      {/* URL Media Import Modal */}
+      <ImportUrlModal
+        projectId={projectId}
+        isOpen={isUrlModalOpen}
+        onClose={() => setIsUrlModalOpen(false)}
+        onAssetImported={(asset, { addToTimeline }) => {
+          onAssetAdded?.(asset);
+          if (addToTimeline) {
+            onAddToTimeline?.(asset);
+          }
+        }}
+      />
     </div>
   );
 }

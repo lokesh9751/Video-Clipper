@@ -13,6 +13,8 @@ import { checkFfmpegAvailable } from './services/exportManager.js';
 import { checkRedisAvailable } from './services/exportQueue.js';
 import transcriptsRouter from './routes/transcripts.js';
 import { checkAiServiceAvailable } from './services/aiClient.js';
+import highlightsRouter from './routes/highlights.js';
+import importsRouter from './routes/imports.js';
 
 const app = express();
 const PORT = Number(process.env.API_PORT || 4000);
@@ -33,6 +35,8 @@ app.use(cors({ origin: CLIENT_ORIGIN }));
 app.use(express.json({ limit: '5mb' }));
 app.use('/uploads', express.static(UPLOADS_DIR));
 app.use('/api/v1/transcripts', transcriptsRouter);
+app.use('/api/v1/highlights', highlightsRouter);
+app.use('/api/v1/imports', importsRouter);
 
 app.get('/api/v1/health', async (_req, res) => {
   const [ffprobe, ffmpeg, database, redis, aiService] = await Promise.all([

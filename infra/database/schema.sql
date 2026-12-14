@@ -80,3 +80,36 @@ CREATE TABLE IF NOT EXISTS asset_transcripts (
     FOREIGN KEY (asset_id) REFERENCES assets(asset_id)
     ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS asset_highlights (
+  asset_id VARCHAR(64) PRIMARY KEY,
+  config_json JSON NOT NULL,
+  audio_analyzed BOOLEAN NOT NULL DEFAULT FALSE,
+  highlights_json JSON NOT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  CONSTRAINT fk_asset_highlights_asset
+    FOREIGN KEY (asset_id) REFERENCES assets(asset_id)
+    ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS media_imports (
+  id VARCHAR(64) PRIMARY KEY,
+  project_id VARCHAR(64) NULL,
+  source_url TEXT NOT NULL,
+  platform VARCHAR(32) NOT NULL DEFAULT 'web',
+  title VARCHAR(255) NOT NULL DEFAULT 'Imported Video',
+  status VARCHAR(32) NOT NULL DEFAULT 'queued',
+  progress INT NOT NULL DEFAULT 0,
+  options_json JSON NOT NULL,
+  asset_id VARCHAR(64) NULL,
+  error_message TEXT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  completed_at TIMESTAMP NULL,
+  CONSTRAINT fk_media_imports_project
+    FOREIGN KEY (project_id) REFERENCES projects(id)
+    ON DELETE SET NULL,
+  CONSTRAINT fk_media_imports_asset
+    FOREIGN KEY (asset_id) REFERENCES assets(asset_id)
+    ON DELETE SET NULL
+);

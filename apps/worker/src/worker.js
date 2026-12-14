@@ -13,6 +13,7 @@ import {
   cleanupTempFile,
   writeTempAssFile,
 } from './services/subtitles.js';
+import './services/mediaImportWorker.js';
 
 const EXPORT_QUEUE_NAME = 'video-exports';
 const EXPORT_CANCEL_CHANNEL = 'clipper:export:cancel';

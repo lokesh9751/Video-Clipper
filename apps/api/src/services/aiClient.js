@@ -51,3 +51,63 @@ export async function requestTranscription({ filePath, language, modelSize }) {
 
   return payload;
 }
+
+export async function requestHighlights({
+  filePath,
+  segments,
+  targetDuration = 25,
+  minDuration = 10,
+  maxDuration = 45,
+  maxHighlights = 5,
+}) {
+  const res = await fetch(`${AI_SERVICE_URL}/highlights`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      filePath,
+      segments,
+      targetDuration,
+      minDuration,
+      maxDuration,
+      maxHighlights,
+    }),
+  });
+
+  let payload = null;
+  try {
+    payload = await res.json();
+  } catch {
+    payload = null;
+  }
+
+  if (!res.ok) {
+    throw new Error(
+      payload?.detail || `Highlight service failed with status ${res.status}.`
+    );
+  }
+
+  return payload;
+}
+
+export async function requestMediaResolve({ url }) {
+  const res = await fetch(`${AI_SERVICE_URL}/media/resolve`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url }),
+  });
+
+  let payload = null;
+  try {
+    payload = await res.json();
+  } catch {
+    payload = null;
+  }
+
+  if (!res.ok) {
+    throw new Error(
+      payload?.detail || `Could not resolve video URL (${res.status}).`
+    );
+  }
+
+  return payload;
+}

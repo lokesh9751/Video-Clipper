@@ -429,8 +429,12 @@ export function Timeline({
                     className="absolute top-1 bottom-1 rounded-[4px] bg-track-audio border border-track-audio-border px-2 flex items-center overflow-hidden pointer-events-none"
                   >
                     <span className="text-[10px] font-mono text-text-secondary truncate">
-                      {asset.audioCodec?.toUpperCase() || 'AUDIO'}
-                    </span>
+  {clip.muted || Number(clip.volume) === 0
+    ? 'MUTED'
+    : clip.volume != null && Number(clip.volume) !== 1
+      ? `${asset.audioCodec?.toUpperCase() || 'AUDIO'} · ${Math.round(Number(clip.volume) * 100)}%`
+      : asset.audioCodec?.toUpperCase() || 'AUDIO'}
+</span>
                   </div>
                 );
               })}

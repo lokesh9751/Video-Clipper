@@ -24,12 +24,17 @@ export function VideoPreview({
   timelineTime,
   isPlaying,
   showCaptions = true,
+  isMuted: controlledMuted,
+  onToggleMute,
   onTimeChange,
   onPlayStateChange,
 }) {
   const videoRef = useRef(null);
-  const [isMuted, setIsMuted] = useState(false);
+  const [internalMuted, setInternalMuted] = useState(false);
   const [playbackError, setPlaybackError] = useState(null);
+
+  const isMuted =
+    controlledMuted !== undefined ? Boolean(controlledMuted) : internalMuted;
 
   const hasClips = project.clips.length > 0;
   const totalDuration = hasClips
@@ -56,10 +61,25 @@ export function VideoPreview({
     ? getActiveCaption(project.captions, timelineTime)
     : null;
 
+  const activeClipVolume =
+    activeHit?.clip?.volume != null
+      ? Math.max(0, Math.min(1, Number(activeHit.clip.volume)))
+      : 1;
+  const activeClipMuted = Boolean(activeHit?.clip?.muted);
+  const effectiveMuted = isMuted || activeClipMuted;
+
   // Clear playback error when source file changes
   useEffect(() => {
     setPlaybackError(null);
   }, [activeAsset?.assetId]);
+
+  // Apply per-clip volume and monitor mute to <video>
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.volume = activeClipVolume;
+    video.muted = effectiveMuted;
+  }, [activeClipVolume, effectiveMuted, activeAsset?.assetId]);
 
   // Keep <video> currentTime synced when scrubbing or switching clips
   useEffect(() => {
@@ -93,6 +113,8 @@ export function VideoPreview({
   const handleLoadedMetadata = () => {
     const video = videoRef.current;
     if (!video) return;
+    video.volume = activeClipVolume;
+    video.muted = effectiveMuted;
     video.currentTime = targetSourceTime;
     if (isPlaying) {
       video.play().catch(() => onPlayStateChange(false));
@@ -144,11 +166,12 @@ export function VideoPreview({
     onPlayStateChange(!isPlaying);
   };
 
-  const toggleMute = () => {
-    const video = videoRef.current;
-    if (!video) return;
-    video.muted = !video.muted;
-    setIsMuted(video.muted);
+  const handleToggleMute = () => {
+    if (onToggleMute) {
+      onToggleMute();
+    } else {
+      setInternalMuted((prev) => !prev);
+    }
   };
 
   return (
@@ -156,8 +179,11 @@ export function VideoPreview({
       {/* Preview Matte */}
       <div className="flex-1 min-h-0 flex items-center justify-center p-3 bg-canvas overflow-hidden relative">
         {hasClips && activeHit && (
-          <div className="absolute top-2 left-3 z-10 px-2 py-0.5 rounded-[3px] bg-elevated/90 border border-border-subtle text-[10px] font-mono text-text-secondary pointer-events-none">
-            SEQ &middot; {activeHit.clip.title}
+          <div className="absolute top-2 left-3 z-10 px-2 py-0.5 rounded-[3px] bg-elevated/90 border border-border-subtle text-[10px] font-mono text-text-secondary pointer-events-none flex items-center gap-1.5">
+            <span>SEQ &middot; {activeHit.clip.title}</span>
+            {activeClipMuted && (
+              <span className="text-status-error">MUTED</span>
+            )}
           </div>
         )}
 
@@ -192,7 +218,7 @@ export function VideoPreview({
             ref={videoRef}
             src={mediaUrl}
             playsInline
-            muted={isMuted}
+            muted={effectiveMuted}
             preload="auto"
             onClick={togglePlay}
             onLoadedMetadata={handleLoadedMetadata}
@@ -256,7 +282,7 @@ export function VideoPreview({
               onPlayStateChange(false);
               onTimeChange(0);
             }}
-            title="Jump to start"
+            title="Jump to start (Home)"
           >
             <SkipBack size={14} strokeWidth={1.75} />
           </Button>
@@ -265,7 +291,7 @@ export function VideoPreview({
             size="icon"
             disabled={!activeAsset || Boolean(playbackError)}
             onClick={togglePlay}
-            title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
+            title={isPlaying ? 'Pause (Space / K)' : 'Play (Space / K)'}
           >
             {isPlaying ? (
               <Pause size={14} strokeWidth={1.75} />
@@ -281,7 +307,7 @@ export function VideoPreview({
               onPlayStateChange(false);
               onTimeChange(totalDuration);
             }}
-            title="Jump to end"
+            title="Jump to end (End)"
           >
             <SkipForward size={14} strokeWidth={1.75} />
           </Button>
@@ -289,10 +315,10 @@ export function VideoPreview({
             variant="ghost"
             size="icon"
             disabled={!activeAsset || !activeAsset.hasAudio || Boolean(playbackError)}
-            onClick={toggleMute}
-            title={isMuted ? 'Unmute' : 'Mute'}
+            onClick={handleToggleMute}
+            title={isMuted ? 'Unmute monitor (M)' : 'Mute monitor (M)'}
           >
-            {isMuted ? (
+            {effectiveMuted ? (
               <VolumeX size={14} strokeWidth={1.75} />
             ) : (
               <Volume2 size={14} strokeWidth={1.75} />

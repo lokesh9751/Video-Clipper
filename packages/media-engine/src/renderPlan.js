@@ -21,6 +21,13 @@ const QUALITY_PRESETS = {
 
 const ALLOWED_FPS = new Set([24, 30, 60]);
 
+export function resolveClipGain(clip) {
+  if (clip?.muted) return 0;
+  const raw = clip?.volume;
+  if (raw == null || !Number.isFinite(Number(raw))) return 1;
+  return Math.round(Math.max(0, Math.min(2, Number(raw))) * 1000) / 1000;
+}
+
 export function resolveExportSettings(settings = {}) {
   const aspectRatio = DIMENSIONS[settings.aspectRatio]
     ? settings.aspectRatio
@@ -51,7 +58,7 @@ export function resolveExportSettings(settings = {}) {
 
 /**
  * Builds a deterministic FFmpeg argument array from a validated project document.
- * `resolveAssetPath` maps an assetId -> verified absolute path on disk.
+ * `resolveAssetPath` maps an asset -> verified absolute path on disk.
  */
 export function buildFfmpegExportPlan({
   project,
@@ -74,7 +81,9 @@ export function buildFfmpegExportPlan({
   let totalDuration = 0;
 
   const anyClipHasAudio = project.clips.some(
-    (clip) => project.assets?.[clip.assetId]?.hasAudio !== false
+    (clip) =>
+      project.assets?.[clip.assetId]?.hasAudio !== false &&
+      resolveClipGain(clip) > 0
   );
 
   project.clips.forEach((clip, idx) => {
@@ -88,7 +97,8 @@ export function buildFfmpegExportPlan({
       throw new Error(`Source file not found for asset "${asset.name}".`);
     }
 
-    const clipDuration = Math.round((clip.sourceEnd - clip.sourceStart) * 1000) / 1000;
+    const clipDuration =
+      Math.round((clip.sourceEnd - clip.sourceStart) * 1000) / 1000;
     if (!Number.isFinite(clipDuration) || clipDuration <= 0) {
       throw new Error(`Clip "${clip.id}" has an invalid duration.`);
     }
@@ -112,8 +122,10 @@ export function buildFfmpegExportPlan({
 
     if (anyClipHasAudio) {
       if (asset.hasAudio !== false) {
+        const gain = resolveClipGain(clip);
+        const volumeStage = gain === 1 ? '' : `,volume=${gain}`;
         filterParts.push(
-          `[${idx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS[a${idx}]`
+          `[${idx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo${volumeStage},asetpts=PTS-STARTPTS[a${idx}]`
         );
       } else {
         filterParts.push(
@@ -128,7 +140,9 @@ export function buildFfmpegExportPlan({
 
   const n = project.clips.length;
   if (anyClipHasAudio) {
-    filterParts.push(`${concatInputs.join('')}concat=n=${n}:v=1:a=1[vout][aout]`);
+    filterParts.push(
+      `${concatInputs.join('')}concat=n=${n}:v=1:a=1[vout][aout]`
+    );
   } else {
     filterParts.push(`${concatInputs.join('')}concat=n=${n}:v=1:a=0[vout]`);
   }

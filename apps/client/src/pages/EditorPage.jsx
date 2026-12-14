@@ -8,6 +8,7 @@ import {
   Check,
   Download,
   Film,
+  Keyboard,
   Loader2,
   Redo2,
   Save,
@@ -34,8 +35,11 @@ import {
 } from '@clipper/editor-core';
 import { Button } from '@/components/common/Button';
 import { Panel } from '@/components/common/Panel';
+import { ShortcutsModal } from '@/components/common/ShortcutsModal';
 import { MediaBin } from '@/components/media/MediaBin';
 import { CaptionsPanel } from '@/components/captions/CaptionsPanel';
+import { AiClipsPanel } from '@/components/ai/AiClipsPanel';
+import { AudioPanel } from '@/components/audio/AudioPanel';
 import { VideoPreview } from '@/components/video-player/VideoPreview';
 import { Timeline } from '@/components/timeline/Timeline';
 import { ClipInspector } from '@/components/clip-editor/ClipInspector';
@@ -46,12 +50,13 @@ import {
   getProject,
   saveProject,
 } from '@/services/projectsApi';
+import { getTranscript } from '@/services/transcriptsApi';
 
 const RAIL_ITEMS = [
   { id: 'media', label: 'Media', icon: Film, phase: 'WEB-2' },
   { id: 'ai', label: 'AI Clips', icon: Sparkles, phase: 'WEB-7' },
   { id: 'captions', label: 'Captions', icon: Captions, phase: 'WEB-6' },
-  { id: 'audio', label: 'Audio', icon: AudioLines, phase: 'WEB-3' },
+  { id: 'audio', label: 'Audio', icon: AudioLines, phase: 'WEB-8' },
 ];
 
 export default function EditorPage() {
@@ -67,6 +72,8 @@ export default function EditorPage() {
     )
   );
   const project = history.present;
+  const projectRef = useRef(project);
+  projectRef.current = project;
 
   const [isLoadingProject, setIsLoadingProject] = useState(true);
   const [loadError, setLoadError] = useState(null);
@@ -87,14 +94,27 @@ export default function EditorPage() {
   const [selectedClipId, setSelectedClipId] = useState(null);
   const [selectedCaptionId, setSelectedCaptionId] = useState(null);
   const [showCaptions, setShowCaptions] = useState(true);
+  const [isPreviewMuted, setIsPreviewMuted] = useState(false);
   const [timelineTime, setTimelineTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isExportOpen, setIsExportOpen] = useState(false);
+  const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
 
   const isDirty =
     !isLoadingProject &&
     Boolean(lastSavedJsonRef.current) &&
     JSON.stringify(project) !== lastSavedJsonRef.current;
+
+  // Warn before closing tab or refreshing with unsaved edits
+  useEffect(() => {
+    if (!isDirty) return undefined;
+    const handleBeforeUnload = (e) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [isDirty]);
 
   // Load project from MySQL & hydrate ONLY this project's scoped Source Bin
   useEffect(() => {
@@ -225,6 +245,108 @@ export default function EditorPage() {
     setActiveAssetId(asset.assetId);
   };
 
+  const appendHighlightClips = useCallback(
+    async (asset, highlightList, { syncCaptions = true } = {}) => {
+      if (!asset || !Array.isArray(highlightList) || highlightList.length === 0) {
+        return;
+      }
+
+      const transcript = syncCaptions
+        ? await getTranscript(asset.assetId).catch(() => null)
+        : null;
+      const segments = Array.isArray(transcript?.segments)
+        ? transcript.segments
+        : [];
+
+      let next = registerAsset(projectRef.current, asset);
+      const appendedCaptions = [];
+      let capCounter = 1;
+      let firstAddedClip = null;
+
+      for (const hl of highlightList) {
+        next = addClipFromAsset(next, asset);
+        const rawAdded = next.clips[next.clips.length - 1];
+        if (!rawAdded) continue;
+
+        next = trimClip(next, rawAdded.id, {
+          sourceStart: Number(hl.start) || 0,
+          sourceEnd: Number(hl.end) || asset.duration,
+        });
+        next = updateClipTitle(next, rawAdded.id, hl.title || asset.name);
+
+        next = {
+          ...next,
+          clips: next.clips.map((c) =>
+            c.id === rawAdded.id ? { ...c, origin: 'ai' } : c
+          ),
+        };
+
+        const finalClip = next.clips.find((c) => c.id === rawAdded.id);
+        if (!finalClip) continue;
+        if (!firstAddedClip) firstAddedClip = finalClip;
+
+        if (syncCaptions && segments.length > 0) {
+          const cStart = Number(finalClip.sourceStart ?? 0);
+          const cEnd = Number(finalClip.sourceEnd ?? asset.duration);
+          const tStart = Number(finalClip.timelineStart ?? 0);
+
+          for (const seg of segments) {
+            const sStart = Number(seg.start ?? 0);
+            const sEnd = Number(seg.end ?? 0);
+            if (sEnd <= cStart || sStart >= cEnd) continue;
+
+            const overlapStart = Math.max(sStart, cStart);
+            const overlapEnd = Math.min(sEnd, cEnd);
+            if (overlapEnd - overlapStart < 0.08) continue;
+
+            const text = String(seg.text || '').trim();
+            if (!text) continue;
+
+            appendedCaptions.push({
+              id: `cap_${Date.now().toString(36)}_${capCounter++}`,
+              clipId: finalClip.id,
+              assetId: asset.assetId,
+              start: Math.round((tStart + (overlapStart - cStart)) * 1000) / 1000,
+              end: Math.round((tStart + (overlapEnd - cStart)) * 1000) / 1000,
+              text,
+            });
+          }
+        }
+      }
+
+      if (appendedCaptions.length > 0) {
+        const existingCaptions = Array.isArray(next.captions)
+          ? next.captions
+          : [];
+        next = {
+          ...next,
+          captions: [...existingCaptions, ...appendedCaptions].sort(
+            (a, b) => a.start - b.start
+          ),
+        };
+      }
+
+      setHistory((prev) => pushHistory(prev, next));
+      setActiveAssetId(asset.assetId);
+      if (firstAddedClip) {
+        setSelectedClipId(firstAddedClip.id);
+        setIsPlaying(false);
+        setTimelineTime(Number(firstAddedClip.timelineStart) || 0);
+      }
+    },
+    []
+  );
+
+  const handleAddHighlight = useCallback(
+    (asset, highlight, opts) => appendHighlightClips(asset, [highlight], opts),
+    [appendHighlightClips]
+  );
+
+  const handleAddAllHighlights = useCallback(
+    (asset, highlights, opts) => appendHighlightClips(asset, highlights, opts),
+    [appendHighlightClips]
+  );
+
   const handleSplitAtTime = useCallback((time) => {
     setIsPlaying(false);
     let createdId = null;
@@ -286,6 +408,30 @@ export default function EditorPage() {
       present: updateClipTitle(prev.present, clipId, title),
     }));
   }, []);
+
+  // Per-clip audio handlers (WEB-8)
+  const handleUpdateClipAudio = useCallback((clipId, patch) => {
+    setHistory((prev) => ({
+      ...prev,
+      present: {
+        ...prev.present,
+        clips: prev.present.clips.map((clip) =>
+          clip.id === clipId ? { ...clip, ...patch } : clip
+        ),
+      },
+    }));
+  }, []);
+
+  const handleResetAllAudio = useCallback(() => {
+    commitProject((prev) => ({
+      ...prev,
+      clips: prev.clips.map((clip) => ({
+        ...clip,
+        volume: 1,
+        muted: false,
+      })),
+    }));
+  }, [commitProject]);
 
   // Caption handlers
   const handleReplaceCaptions = useCallback(
@@ -357,11 +503,12 @@ export default function EditorPage() {
     }
   }, [activeProject.clips, timelineTime]);
 
-  // Global NLE keyboard shortcuts (including Ctrl+S)
+  // Global NLE keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e) => {
       const tag = e.target?.tagName;
-      const isTyping = tag === 'INPUT' || tag === 'TEXTAREA';
+      const isTyping =
+        tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
@@ -382,11 +529,48 @@ export default function EditorPage() {
 
       if (isTyping) return;
 
-      if (e.code === 'Space') {
+      if (e.key === '?') {
+        e.preventDefault();
+        setIsShortcutsOpen((open) => !open);
+        return;
+      }
+
+      if (isExportOpen || isShortcutsOpen) return;
+
+      const total =
+        activeProject.clips.length > 0
+          ? getTotalTimelineDuration(activeProject.clips)
+          : activeAsset?.duration || 0;
+
+      if (e.code === 'Space' || e.key.toLowerCase() === 'k') {
         e.preventDefault();
         if (activeProject.clips.length > 0 || activeAsset) {
           setIsPlaying((p) => !p);
         }
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        const step = e.shiftKey ? 1 : 0.25;
+        setIsPlaying(false);
+        setTimelineTime((t) => Math.max(0, Math.round((t - step) * 100) / 100));
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        const step = e.shiftKey ? 1 : 0.25;
+        setIsPlaying(false);
+        setTimelineTime((t) =>
+          Math.min(total, Math.round((t + step) * 100) / 100)
+        );
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        setIsPlaying(false);
+        setTimelineTime(0);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        setIsPlaying(false);
+        setTimelineTime(total);
+      } else if (e.key.toLowerCase() === 'm') {
+        setIsPreviewMuted((m) => !m);
+      } else if (e.key.toLowerCase() === 'c') {
+        setShowCaptions((v) => !v);
       } else if (e.key.toLowerCase() === 'v') {
         setActiveTool('select');
       } else if (e.key.toLowerCase() === 'b') {
@@ -395,6 +579,9 @@ export default function EditorPage() {
         setSnapEnabled((s) => !s);
       } else if (e.key.toLowerCase() === 's') {
         handleSplitAtTime(timelineTime);
+      } else if (e.key === 'Escape') {
+        setSelectedClipId(null);
+        setSelectedCaptionId(null);
       } else if (
         (e.key === 'Delete' || e.key === 'Backspace') &&
         selectedClipId
@@ -407,10 +594,12 @@ export default function EditorPage() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
-    activeProject.clips.length,
+    activeProject.clips,
     activeAsset,
     timelineTime,
     selectedClipId,
+    isExportOpen,
+    isShortcutsOpen,
     handleSave,
     handleUndo,
     handleRedo,
@@ -513,6 +702,14 @@ export default function EditorPage() {
 
         {/* Right Actions */}
         <div className="flex items-center gap-2">
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={() => setIsShortcutsOpen(true)}
+            title="Keyboard shortcuts (?)"
+          >
+            <Keyboard size={15} strokeWidth={1.75} />
+          </Button>
           <Button
             variant="secondary"
             size="compact"
@@ -617,18 +814,28 @@ export default function EditorPage() {
                 onAddCaption={handleAddCaption}
                 onDeleteCaption={handleDeleteCaption}
               />
+            ) : activeRailItem.id === 'ai' ? (
+              <AiClipsPanel
+                assets={assetsList}
+                activeAssetId={activeAssetId}
+                timelineClips={activeProject.clips}
+                onAddHighlight={handleAddHighlight}
+                onAddAllHighlights={handleAddAllHighlights}
+              />
             ) : (
-              <div className="p-4 h-full flex flex-col items-center justify-center text-center gap-2">
-                <p className="text-[12px] font-medium text-text-primary">
-                  {activeRailItem.label} panel ready
-                </p>
-                <p className="text-[11px] text-text-secondary max-w-[200px]">
-                  {activeRailItem.id === 'ai' &&
-                    'AI highlight suggestions with source timestamps and editorial scores arrive in WEB-7.'}
-                  {activeRailItem.id === 'audio' &&
-                    'Linked source audio appears on A1. Volume & mixing controls expand in later phases.'}
-                </p>
-              </div>
+              <AudioPanel
+                project={activeProject}
+                selectedClipId={selectedClipId}
+                isPreviewMuted={isPreviewMuted}
+                onTogglePreviewMute={() => setIsPreviewMuted((m) => !m)}
+                onSelectClip={setSelectedClipId}
+                onSeek={(nextTime) => {
+                  setIsPlaying(false);
+                  setTimelineTime(nextTime);
+                }}
+                onUpdateClipAudio={handleUpdateClipAudio}
+                onResetAllAudio={handleResetAllAudio}
+              />
             )}
           </Panel>
         )}
@@ -639,6 +846,8 @@ export default function EditorPage() {
           timelineTime={timelineTime}
           isPlaying={isPlaying}
           showCaptions={showCaptions}
+          isMuted={isPreviewMuted}
+          onToggleMute={() => setIsPreviewMuted((m) => !m)}
           onTimeChange={setTimelineTime}
           onPlayStateChange={setIsPlaying}
         />
@@ -705,6 +914,11 @@ export default function EditorPage() {
         isOpen={isExportOpen}
         onClose={() => setIsExportOpen(false)}
         onEnsureSaved={isDirty ? handleSave : undefined}
+      />
+
+      <ShortcutsModal
+        isOpen={isShortcutsOpen}
+        onClose={() => setIsShortcutsOpen(false)}
       />
     </div>
   );

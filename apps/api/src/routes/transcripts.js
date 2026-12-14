@@ -46,17 +46,23 @@ router.post('/:assetId', async (req, res) => {
   const { language = null, modelSize = 'base', force = false } = req.body || {};
 
   try {
-    // Return cached transcript unless force re-run is requested
+    // Return cached transcript only if non-empty and matching requested model/language
     if (!force) {
       const [cached] = await pool.query(
         'SELECT * FROM asset_transcripts WHERE asset_id = ?',
         [assetId]
       );
       if (cached.length > 0) {
-        return res.json({
-          transcript: mapTranscriptRow(cached[0]),
-          cached: true,
-        });
+        const mapped = mapTranscriptRow(cached[0]);
+        const sameModel = !modelSize || mapped.modelSize === modelSize;
+        const sameLanguage = !language || mapped.language === language;
+
+        if (mapped.segments.length > 0 && sameModel && sameLanguage) {
+          return res.json({
+            transcript: mapped,
+            cached: true,
+          });
+        }
       }
     }
 
@@ -87,6 +93,21 @@ router.post('/:assetId', async (req, res) => {
       modelSize,
     });
 
+    const segments = Array.isArray(result.segments) ? result.segments : [];
+
+    // Do not cache empty results so retries/settings changes run fresh
+    if (segments.length === 0) {
+      return res.status(200).json({
+        transcript: {
+          assetId,
+          language: result.language || language || null,
+          modelSize: result.modelSize || modelSize,
+          segments: [],
+        },
+        cached: false,
+      });
+    }
+
     await pool.query(
       `INSERT INTO asset_transcripts (asset_id, language, model_size, segments_json)
        VALUES (?, ?, ?, ?)
@@ -98,7 +119,7 @@ router.post('/:assetId', async (req, res) => {
         assetId,
         result.language || null,
         result.modelSize || modelSize,
-        JSON.stringify(result.segments || []),
+        JSON.stringify(segments),
       ]
     );
 

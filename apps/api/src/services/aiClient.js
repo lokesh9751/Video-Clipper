@@ -111,3 +111,26 @@ export async function requestMediaResolve({ url }) {
 
   return payload;
 }
+
+export async function requestFacecamDetect({ filePath }) {
+  const res = await fetch(`${AI_SERVICE_URL}/facecam/detect`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filePath }),
+  });
+
+  let payload = null;
+  try {
+    payload = await res.json();
+  } catch {
+    payload = null;
+  }
+
+  if (!res.ok) {
+    throw new Error(
+      payload?.detail || `Facecam detection failed (${res.status}).`
+    );
+  }
+
+  return payload;
+}

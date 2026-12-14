@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
-import { buildFfmpegExportPlan } from '@clipper/media-engine';
+import { buildCustomExportPlan } from './services/exportBuilder.js';
 import { probeMedia } from './services/ffprobe.js';
 import {
   applyAssFilterToFfmpegArgs,
@@ -39,7 +39,6 @@ const pool = mysql.createPool({
 const runningProcesses = new Map();
 const cancelledIds = new Set();
 
-// Listen for cancellation signals from apps/api
 const redisSub = new Redis(redisConnection);
 redisSub.subscribe(EXPORT_CANCEL_CHANNEL);
 redisSub.on('message', (_channel, exportId) => {
@@ -131,7 +130,7 @@ const worker = new Worker(
     let tempAssPath = null;
 
     try {
-      const plan = buildFfmpegExportPlan({
+      const plan = buildCustomExportPlan({
         project,
         exportSettings,
         outputPath,
@@ -149,12 +148,27 @@ const worker = new Worker(
           String(c?.text || '').trim().length > 0 &&
           Number(c.end) > Number(c.start)
       );
+      const validOverlays = (project.textOverlays || []).filter(
+        (o) =>
+          String(o?.text || '').trim().length > 0 &&
+          Number(o.end) > Number(o.start)
+      );
 
-      if (exportSettings?.burnCaptions && validCaptions.length > 0) {
-        tempAssPath = await writeTempAssFile(exportId, validCaptions, {
-          ...plan.settings,
-          captionStyle: exportSettings.captionStyle || 'box',
-        });
+      if (validCaptions.length > 0 || validOverlays.length > 0) {
+        tempAssPath = await writeTempAssFile(
+          exportId,
+          validCaptions,
+          {
+            ...plan.settings,
+            captionStyle:
+              project.settings?.captionTheme?.templateId ||
+              project.settings?.captionStyle ||
+              exportSettings?.captionStyle ||
+              'box',
+            captionTheme: project.settings?.captionTheme || null,
+          },
+          validOverlays
+        );
         ffmpegArgs = applyAssFilterToFfmpegArgs(plan.args, tempAssPath);
       }
 

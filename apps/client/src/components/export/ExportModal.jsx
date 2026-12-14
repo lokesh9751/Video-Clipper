@@ -1,579 +1,432 @@
 import { useEffect, useState } from 'react';
 import {
   AlertCircle,
-  Captions,
   CheckCircle2,
   Download,
-  FileVideo,
+  Film,
   Loader2,
-  RotateCcw,
   X,
 } from 'lucide-react';
-import { getTotalTimelineDuration } from '@clipper/editor-core';
+import { getClipDuration } from '@clipper/editor-core';
 import { Button } from '@/components/common/Button';
-import {
-  cancelExport,
-  fetchExportStatus,
-  listProjectExports,
-  resolveExportDownloadUrl,
-  startExport,
-} from '@/services/exportsApi';
-import { formatDuration, formatFileSize } from '@/utils/formatters';
+import { formatDuration } from '@/utils/formatters';
 
-const ASPECT_OPTIONS = [
-  { value: '16:9', label: '16:9 Landscape' },
-  { value: '9:16', label: '9:16 Vertical' },
-  { value: '1:1', label: '1:1 Square' },
+const API_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000/api/v1';
+
+const RESOLUTION_OPTIONS = [
+  { id: '720p', label: '720p HD', subtitle: 'Faster export' },
+  { id: '1080p', label: '1080p Full HD', subtitle: 'Recommended' },
 ];
 
-const RESOLUTION_OPTIONS = ['720p', '1080p'];
-const FPS_OPTIONS = [24, 30, 60];
+const FPS_OPTIONS = [30, 60];
+
 const QUALITY_OPTIONS = [
-  { value: 'draft', label: 'Draft (Fast)' },
-  { value: 'balanced', label: 'Balanced' },
-  { value: 'high', label: 'High (Slow)' },
+  { id: 'fast', label: 'Fast — Smaller file' },
+  { id: 'balanced', label: 'Balanced — Best for socials' },
+  { id: 'high', label: 'High — Max sharpness' },
 ];
 
-const CAPTION_STYLE_OPTIONS = [
-  { value: 'box', label: 'Classic Box' },
-  { value: 'outline', label: 'Bold Outline' },
-  { value: 'minimal', label: 'Clean Subtle' },
-];
+function getExportDimensions(aspectRatio, resolution) {
+  const is1080 = resolution === '1080p';
+  if (aspectRatio === '9:16') {
+    return is1080 ? { width: 1080, height: 1920 } : { width: 720, height: 1280 };
+  }
+  if (aspectRatio === '1:1') {
+    return is1080 ? { width: 1080, height: 1080 } : { width: 720, height: 720 };
+  }
+  return is1080 ? { width: 1920, height: 1080 } : { width: 1280, height: 720 };
+}
 
-const OUTPUT_DIMENSIONS = {
-  '16:9': { '720p': '1280 × 720', '1080p': '1920 × 1080' },
-  '9:16': { '720p': '720 × 1280', '1080p': '1080 × 1920' },
-  '1:1': { '720p': '720 × 720', '1080p': '1080 × 1080' },
-};
-
-function SpecCell({ label, value }) {
-  return (
-    <div className="bg-elevated/70 border border-border-subtle rounded-[3px] px-2 py-1.5 flex flex-col gap-0.5 min-w-0">
-      <span className="text-[9px] font-mono uppercase tracking-wider text-text-muted">
-        {label}
-      </span>
-      <span className="tabular-timecode text-[11px] font-medium text-text-primary truncate">
-        {value}
-      </span>
-    </div>
+function getTotalSequenceDuration(clips = [], audioClips = []) {
+  const maxV = clips.reduce(
+    (maxEnd, clip) =>
+      Math.max(maxEnd, (Number(clip.timelineStart) || 0) + getClipDuration(clip)),
+    0
   );
+  const maxA = audioClips.reduce((maxEnd, ac) => {
+    const srcDur = Math.max(
+      0,
+      (Number(ac.sourceEnd) || 0) - (Number(ac.sourceStart) || 0)
+    );
+    const speed = Math.max(0.25, Math.min(3, Number(ac.speed) || 1));
+    return Math.max(maxEnd, (Number(ac.timelineStart) || 0) + srcDur / speed);
+  }, 0);
+  return Math.max(maxV, maxA);
 }
 
 export function ExportModal({ project, isOpen, onClose, onEnsureSaved }) {
-  const captionCount = Array.isArray(project.captions)
-    ? project.captions.filter((c) => String(c?.text || '').trim().length > 0).length
-    : 0;
+  const [resolution, setResolution] = useState('1080p');
+  const [fps, setFps] = useState(30);
+  const [quality, setQuality] = useState('balanced');
 
-  const [settings, setSettings] = useState({
-    aspectRatio: project.settings?.aspectRatio || '16:9',
-    resolution: project.settings?.resolution || '1080p',
-    fps: project.settings?.fps || 30,
-    quality: 'balanced',
-    burnCaptions: captionCount > 0,
-    captionStyle: 'box',
-  });
+  const [isExporting, setIsExporting] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [statusLabel, setStatusLabel] = useState('');
+  const [downloadUrl, setDownloadUrl] = useState(null);
+  const [error, setError] = useState(null);
 
-  const [job, setJob] = useState(null);
-  const [recentExports, setRecentExports] = useState([]);
-  const [requestError, setRequestError] = useState(null);
-  const [isSubmitting, setIsSubmitting] = useState(false);
+  const aspectRatio = project?.settings?.aspectRatio || '16:9';
+  const clips = Array.isArray(project?.clips) ? project.clips : [];
+  const audioClips = Array.isArray(project?.audioClips)
+    ? project.audioClips
+    : [];
+  const captions = Array.isArray(project?.captions) ? project.captions : [];
+  const textOverlays = Array.isArray(project?.textOverlays)
+    ? project.textOverlays
+    : [];
 
-  const isActiveJob = job?.status === 'queued' || job?.status === 'processing';
-  const isCompleted = job?.status === 'completed';
-  const totalDuration = getTotalTimelineDuration(project.clips);
-  const targetDimensions =
-    OUTPUT_DIMENSIONS[settings.aspectRatio]?.[settings.resolution] ||
-    '1920 × 1080';
+  const totalDuration = getTotalSequenceDuration(clips, audioClips);
+  const dims = getExportDimensions(aspectRatio, resolution);
 
-  // Default burnCaptions to ON when opening modal if captions exist
   useEffect(() => {
     if (!isOpen) return;
-    setSettings((prev) => ({
-      ...prev,
-      burnCaptions: captionCount > 0 ? prev.burnCaptions || true : false,
-    }));
-  }, [isOpen, captionCount]);
-
-  // Load persisted export jobs for this project when modal opens
-  useEffect(() => {
-    if (!isOpen) return undefined;
-    let active = true;
-    setRequestError(null);
-    setIsSubmitting(false);
-
-    listProjectExports(project.id)
-      .then((items) => {
-        if (!active) return;
-        setRecentExports(items);
-        const activeJob = items.find(
-          (item) => item.status === 'queued' || item.status === 'processing'
-        );
-        const latestCompleted = items.find((item) => item.status === 'completed');
-        const nextJob = activeJob || latestCompleted || null;
-        setJob(nextJob);
-
-        if (activeJob?.settings) {
-          setSettings((prev) => ({
-            aspectRatio: activeJob.settings.aspectRatio || prev.aspectRatio,
-            resolution: activeJob.settings.resolution || prev.resolution,
-            fps: activeJob.settings.fps || prev.fps,
-            quality: activeJob.settings.quality || prev.quality,
-            burnCaptions: Boolean(activeJob.settings.burnCaptions),
-            captionStyle: activeJob.settings.captionStyle || prev.captionStyle,
-          }));
-        }
-      })
-      .catch((err) => {
-        if (active) {
-          setRecentExports([]);
-          setJob(null);
-          setRequestError(err.message || 'Could not load project exports.');
-        }
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [isOpen, project.id]);
-
-  // Poll export status while queued or processing in BullMQ worker
-  useEffect(() => {
-    if (!isOpen || !job?.id || !isActiveJob) return undefined;
-
-    let active = true;
-    const poll = async () => {
-      try {
-        const updated = await fetchExportStatus(job.id);
-        if (!active) return;
-        setJob(updated);
-        if (updated.status === 'completed' || updated.status === 'failed') {
-          const items = await listProjectExports(project.id).catch(() => []);
-          if (active && items.length > 0) setRecentExports(items);
-        }
-      } catch (err) {
-        if (active) {
-          setRequestError(err.message || 'Lost connection while polling export.');
-        }
-      }
-    };
-
-    const intervalId = window.setInterval(poll, 600);
-    return () => {
-      active = false;
-      window.clearInterval(intervalId);
-    };
-  }, [isOpen, job?.id, isActiveJob, project.id]);
+    setError(null);
+    setDownloadUrl(null);
+    setProgress(0);
+    setStatusLabel('');
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen) return undefined;
     const onKeyDown = (e) => {
-      if (e.key === 'Escape' && !isActiveJob) {
-        onClose();
-      }
+      if (e.key === 'Escape' && !isExporting) onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, isActiveJob, onClose]);
+  }, [isOpen, isExporting, onClose]);
 
   if (!isOpen) return null;
 
   const handleStartExport = async () => {
-    setRequestError(null);
-    setIsSubmitting(true);
+    if (!project?.id || clips.length === 0 || isExporting) return;
+
+    setIsExporting(true);
+    setError(null);
+    setDownloadUrl(null);
+    setProgress(5);
+    setStatusLabel('Saving latest timeline edits...');
+
     try {
-      const latestProject = onEnsureSaved ? await onEnsureSaved() : project;
-      const created = await startExport(latestProject, {
-        ...settings,
-        burnCaptions: settings.burnCaptions && captionCount > 0,
+      let projectToExport = project;
+      if (onEnsureSaved) {
+        const saved = await onEnsureSaved();
+        if (saved && typeof saved === 'object') {
+          projectToExport = saved;
+        }
+      }
+
+      setProgress(12);
+      setStatusLabel('Starting export...');
+
+      const startRes = await fetch(`${API_BASE_URL}/exports`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          project: projectToExport,
+          settings: {
+            resolution,
+            width: dims.width,
+            height: dims.height,
+            aspectRatio,
+            fps,
+            quality,
+            captionStyle:
+              projectToExport.settings?.captionTheme?.templateId ||
+              projectToExport.settings?.captionStyle ||
+              'box',
+          },
+        }),
       });
-      setJob(created);
+
+      const startPayload = await startRes.json().catch(() => null);
+      if (!startRes.ok) {
+        throw new Error(
+          startPayload?.error || `Could not start export (${startRes.status}).`
+        );
+      }
+
+      const job = startPayload?.export || startPayload?.job || startPayload;
+      const exportId = job?.id || job?.exportId;
+      if (!exportId) {
+        throw new Error('Export job ID missing from server response.');
+      }
+
+      setStatusLabel('Rendering video...');
+
+      let current = job;
+      while (
+        current?.status === 'queued' ||
+        current?.status === 'processing' ||
+        current?.status === 'rendering'
+      ) {
+        await new Promise((r) => setTimeout(r, 800));
+        const pollRes = await fetch(
+          `${API_BASE_URL}/exports/${encodeURIComponent(exportId)}`
+        );
+        const pollPayload = await pollRes.json().catch(() => null);
+        if (!pollRes.ok) {
+          throw new Error(
+            pollPayload?.error || 'Lost connection while checking export status.'
+          );
+        }
+        current = pollPayload?.export || pollPayload?.job || pollPayload;
+        const pct = Math.max(
+          15,
+          Math.min(99, Number(current?.progress ?? 15))
+        );
+        setProgress(pct);
+        setStatusLabel(
+          current?.status === 'queued'
+            ? 'Waiting for render worker...'
+            : `Rendering video (${Math.round(pct)}%)...`
+        );
+      }
+
+      if (current?.status !== 'completed') {
+        throw new Error(
+          current?.error ||
+            current?.errorMessage ||
+            current?.error_message ||
+            'Video render failed.'
+        );
+      }
+
+      const rawDownload =
+        current.downloadUrl ||
+        current.download_url ||
+        current.outputUrl ||
+        `/api/v1/exports/${encodeURIComponent(exportId)}/download`;
+
+      const apiOrigin = new URL(API_BASE_URL, window.location.origin).origin;
+      const resolvedDownload = rawDownload.startsWith('http')
+        ? rawDownload
+        : `${apiOrigin}${rawDownload.startsWith('/') ? '' : '/'}${rawDownload}`;
+
+      setProgress(100);
+      setStatusLabel('Export complete');
+      setDownloadUrl(resolvedDownload);
     } catch (err) {
-      setRequestError(err.message || 'Could not start export.');
+      setError(err.message || 'Export failed.');
+      setStatusLabel('');
     } finally {
-      setIsSubmitting(false);
+      setIsExporting(false);
     }
   };
-
-  const handleCancel = async () => {
-    if (!job?.id) return;
-    try {
-      const updated = await cancelExport(job.id);
-      setJob(updated);
-    } catch (err) {
-      setRequestError(err.message || 'Could not cancel export.');
-    }
-  };
-
-  const downloadHref = job?.downloadUrl
-    ? resolveExportDownloadUrl(job.downloadUrl)
-    : '';
-
-  const completedHistory = recentExports
-    .filter((item) => item.status === 'completed' && item.id !== job?.id)
-    .slice(0, 3);
 
   return (
     <div
       role="dialog"
       aria-modal="true"
-      aria-labelledby="export-modal-title"
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-[2px] flex items-center justify-center p-4"
+      aria-label="Export video"
+      onClick={() => !isExporting && onClose()}
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
     >
-      <div className="w-full max-w-[460px] rounded-[4px] bg-elevated border border-border-default shadow-[var(--shadow-overlay)] flex flex-col overflow-hidden">
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-[460px] rounded-2xl bg-[#111114] border border-white/10 shadow-[var(--shadow-overlay)] overflow-hidden flex flex-col"
+      >
         {/* Header */}
-        <header className="h-10 px-4 bg-base border-b border-border-subtle flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <h2
-              id="export-modal-title"
-              className="text-[13px] font-semibold tracking-tight text-text-primary shrink-0"
-            >
-              Export MP4
+        <header className="h-12 px-5 border-b border-border-subtle flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 min-w-0">
+            <Film size={15} className="text-white shrink-0" />
+            <h2 className="font-display text-[15px] font-semibold tracking-tight text-text-primary truncate">
+              Export video
             </h2>
-            <span className="h-3.5 w-px bg-border-default shrink-0" />
-            <span className="tabular-timecode text-[11px] text-text-secondary truncate">
-              {project.clips.length} clip{project.clips.length === 1 ? '' : 's'} &middot;{' '}
-              {formatDuration(totalDuration)}
-            </span>
           </div>
           <button
             type="button"
+            disabled={isExporting}
             onClick={onClose}
-            disabled={isActiveJob}
-            aria-label="Close export dialog"
-            className="w-6 h-6 rounded-[3px] flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-interactive disabled:opacity-40 transition-colors"
+            aria-label="Close export modal"
+            className="h-7 w-7 rounded-lg text-text-secondary hover:text-text-primary hover:bg-interactive flex items-center justify-center transition-colors disabled:opacity-40 cursor-pointer"
           >
-            <X size={15} strokeWidth={1.75} />
+            <X size={15} />
           </button>
         </header>
 
         {/* Body */}
-        <div className="p-4 flex flex-col gap-3.5 max-h-[78vh] overflow-y-auto">
-          {/* Output Configuration */}
-          <div className="flex flex-col gap-2.5">
-            <div className="flex items-center justify-between">
-              <span className="text-[10px] font-mono uppercase tracking-wider text-text-muted">
-                Render Settings
-              </span>
-              <span className="tabular-timecode text-[10px] text-text-secondary bg-base border border-border-subtle px-1.5 py-0.5 rounded-[3px]">
-                {targetDimensions} &middot; {settings.fps} fps
-                {settings.burnCaptions && captionCount > 0 ? ' · CC' : ''}
-              </span>
-            </div>
+        <div className="p-5 flex flex-col gap-4">
+          {/* Sequence Summary */}
+          <div className="rounded-xl bg-canvas border border-border-subtle px-3.5 py-2.5 flex items-center justify-between gap-3 text-[12px]">
+            <span className="font-medium text-text-primary truncate">
+              {project?.title || 'Untitled Project'}
+            </span>
+            <span className="text-text-secondary shrink-0 tabular-nums text-[12px]">
+              {aspectRatio} &middot; {dims.width}&times;{dims.height} &middot;{' '}
+              {formatDuration(totalDuration)}
+            </span>
+          </div>
 
+          {/* Resolution */}
+          <div className="flex flex-col gap-2">
+            <span className="text-[12px] font-medium text-text-secondary">
+              Resolution
+            </span>
             <div className="grid grid-cols-2 gap-2.5">
-              <label className="flex flex-col gap-1">
-                <span className="text-[11px] text-text-secondary">Aspect Ratio</span>
-                <select
-                  value={settings.aspectRatio}
-                  disabled={isActiveJob}
-                  onChange={(e) =>
-                    setSettings((s) => ({ ...s, aspectRatio: e.target.value }))
-                  }
-                  className="h-8 px-2.5 rounded-[4px] bg-base border border-border-default hover:border-border-strong focus:border-accent focus:outline-none text-[12px] text-text-primary disabled:opacity-50 transition-colors"
-                >
-                  {ASPECT_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
+              {RESOLUTION_OPTIONS.map((opt) => {
+                const active = resolution === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={isExporting}
+                    onClick={() => setResolution(opt.id)}
+                    className={`rounded-xl border px-3.5 py-2.5 text-left transition-all cursor-pointer disabled:opacity-50 ${
+                      active
+                        ? 'bg-elevated border-white text-white shadow-xs'
+                        : 'bg-canvas border-border-subtle text-text-secondary hover:border-border-strong hover:text-text-primary'
+                    }`}
+                  >
+                    <div className="font-display text-[13px] font-semibold tracking-tight">
                       {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="flex flex-col gap-1">
-                <span className="text-[11px] text-text-secondary">Resolution</span>
-                <select
-                  value={settings.resolution}
-                  disabled={isActiveJob}
-                  onChange={(e) =>
-                    setSettings((s) => ({ ...s, resolution: e.target.value }))
-                  }
-                  className="h-8 px-2.5 rounded-[4px] bg-base border border-border-default hover:border-border-strong focus:border-accent focus:outline-none text-[12px] text-text-primary disabled:opacity-50 transition-colors"
-                >
-                  {RESOLUTION_OPTIONS.map((res) => (
-                    <option key={res} value={res}>
-                      {res}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="flex flex-col gap-1">
-                <span className="text-[11px] text-text-secondary">Frame Rate</span>
-                <select
-                  value={settings.fps}
-                  disabled={isActiveJob}
-                  onChange={(e) =>
-                    setSettings((s) => ({ ...s, fps: Number(e.target.value) }))
-                  }
-                  className="h-8 px-2.5 rounded-[4px] bg-base border border-border-default hover:border-border-strong focus:border-accent focus:outline-none text-[12px] text-text-primary disabled:opacity-50 transition-colors"
-                >
-                  {FPS_OPTIONS.map((fps) => (
-                    <option key={fps} value={fps}>
-                      {fps} fps
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="flex flex-col gap-1">
-                <span className="text-[11px] text-text-secondary">Quality</span>
-                <select
-                  value={settings.quality}
-                  disabled={isActiveJob}
-                  onChange={(e) =>
-                    setSettings((s) => ({ ...s, quality: e.target.value }))
-                  }
-                  className="h-8 px-2.5 rounded-[4px] bg-base border border-border-default hover:border-border-strong focus:border-accent focus:outline-none text-[12px] text-text-primary disabled:opacity-50 transition-colors"
-                >
-                  {QUALITY_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-
-            {/* Burn-in Captions Controls (WEB-6) */}
-            <div className="rounded-[4px] bg-base border border-border-subtle px-2.5 py-2 flex items-center justify-between gap-3">
-              <label
-                className={`flex items-center gap-2 text-[12px] select-none ${
-                  captionCount === 0 || isActiveJob
-                    ? 'opacity-50 cursor-not-allowed'
-                    : 'cursor-pointer'
-                }`}
-              >
-                <input
-                  type="checkbox"
-                  checked={settings.burnCaptions && captionCount > 0}
-                  disabled={captionCount === 0 || isActiveJob}
-                  onChange={(e) =>
-                    setSettings((s) => ({ ...s, burnCaptions: e.target.checked }))
-                  }
-                  className="accent-accent rounded-[3px]"
-                />
-                <Captions size={14} strokeWidth={1.75} className="text-text-secondary" />
-                <span className="text-text-primary">Burn-in Captions</span>
-                <span className="text-[10px] font-mono text-text-muted">
-                  ({captionCount})
-                </span>
-              </label>
-
-              {captionCount > 0 && settings.burnCaptions && (
-                <select
-                  value={settings.captionStyle}
-                  disabled={isActiveJob}
-                  aria-label="Caption burn-in style"
-                  onChange={(e) =>
-                    setSettings((s) => ({ ...s, captionStyle: e.target.value }))
-                  }
-                  className="h-7 px-2 rounded-[3px] bg-elevated border border-border-default text-[11px] text-text-primary disabled:opacity-50"
-                >
-                  {CAPTION_STYLE_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              )}
+                    </div>
+                    <div className="text-[11px] text-text-muted mt-0.5">
+                      {opt.subtitle}
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
-          {/* Queued / Processing Progress */}
-          {isActiveJob && (
-            <div className="rounded-[4px] bg-base border border-border-default p-3 flex flex-col gap-2.5">
+          {/* Frame Rate & Quality */}
+          <div className="grid grid-cols-2 gap-3">
+            <div className="flex flex-col gap-2">
+              <span className="text-[12px] font-medium text-text-secondary">
+                Frame rate
+              </span>
+              <div className="grid grid-cols-2 gap-1.5">
+                {FPS_OPTIONS.map((val) => (
+                  <button
+                    key={val}
+                    type="button"
+                    disabled={isExporting}
+                    onClick={() => setFps(val)}
+                    className={`h-9 rounded-xl border text-[12px] font-medium tabular-nums transition-colors cursor-pointer disabled:opacity-50 ${
+                      fps === val
+                        ? 'bg-white text-[#09090b] border-white font-semibold'
+                        : 'bg-canvas text-text-secondary border-border-subtle hover:border-border-strong hover:text-text-primary'
+                    }`}
+                  >
+                    {val} fps
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-2">
+              <span className="text-[12px] font-medium text-text-secondary">
+                Quality
+              </span>
+              <select
+                value={quality}
+                disabled={isExporting}
+                onChange={(e) => setQuality(e.target.value)}
+                className="h-9 px-3 rounded-xl bg-elevated border border-border-default text-[12px] font-medium text-text-primary disabled:opacity-50 focus:outline-none focus:border-white/40"
+              >
+                {QUALITY_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* Active Layers Info */}
+          <div className="text-[12px] text-text-muted flex items-center justify-between pt-1">
+            <span>
+              Includes {clips.length} clip{clips.length === 1 ? '' : 's'}
+              {captions.length > 0 ? `, ${captions.length} captions` : ''}
+              {textOverlays.length > 0
+                ? `, ${textOverlays.length} text layers`
+                : ''}
+            </span>
+            <span className="text-[11px] font-medium text-text-secondary">
+              MP4 (H.264)
+            </span>
+          </div>
+
+          {/* Progress */}
+          {isExporting && (
+            <div className="rounded-xl bg-canvas border border-border-subtle p-3 flex flex-col gap-2">
               <div className="flex items-center justify-between text-[12px]">
-                <span className="flex items-center gap-2 text-text-primary font-medium">
-                  <Loader2 size={14} className="animate-spin text-accent shrink-0" />
-                  {job.status === 'queued'
-                    ? 'Queued in background worker...'
-                    : 'Rendering with FFmpeg...'}
+                <span className="text-text-primary flex items-center gap-1.5">
+                  <Loader2 size={13} className="animate-spin" />
+                  {statusLabel}
                 </span>
-                <span className="tabular-timecode text-[12px] font-semibold text-text-primary">
-                  {job.progress}%
+                <span className="tabular-nums text-text-secondary font-medium">
+                  {Math.round(progress)}%
                 </span>
               </div>
               <div className="h-1.5 w-full bg-elevated rounded-full overflow-hidden">
                 <div
-                  className="h-full bg-accent transition-all duration-200"
-                  style={{ width: `${Math.max(2, job.progress)}%` }}
+                  className="h-full bg-white transition-all duration-200"
+                  style={{ width: `${Math.max(4, progress)}%` }}
                 />
               </div>
-              <div className="text-[10px] font-mono text-text-muted">
-                Safe to refresh or close — rendering continues in the background worker.
-              </div>
             </div>
           )}
 
-          {/* Completed State */}
-          {isCompleted && (
-            <div className="rounded-[4px] bg-base border border-status-success/50 p-3 flex flex-col gap-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 text-[12px] font-medium text-text-primary">
-                  <CheckCircle2
-                    size={14}
-                    strokeWidth={2}
-                    className="text-status-success shrink-0"
-                  />
-                  Export verified and ready
-                </div>
-                <div className="flex items-center gap-1">
-                  {job.settings?.burnCaptions && (
-                    <span className="text-[10px] font-mono uppercase text-text-secondary bg-elevated border border-border-subtle px-1.5 py-0.5 rounded-[3px]">
-                      CC
-                    </span>
-                  )}
-                  <span className="text-[10px] font-mono uppercase text-status-success bg-status-success/10 border border-status-success/30 px-1.5 py-0.5 rounded-[3px]">
-                    MP4
-                  </span>
-                </div>
+          {/* Success */}
+          {downloadUrl && !isExporting && (
+            <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-3 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-[12px] text-emerald-200">
+                <CheckCircle2 size={15} className="text-emerald-400 shrink-0" />
+                <span>Your video is ready to download.</span>
               </div>
-
-              {/* Output Telemetry Grid */}
-              {job.outputMetadata && (
-                <div className="grid grid-cols-4 gap-1.5">
-                  <SpecCell
-                    label="Res"
-                    value={`${job.outputMetadata.width}×${job.outputMetadata.height}`}
-                  />
-                  <SpecCell
-                    label="FPS"
-                    value={`${job.outputMetadata.fps || settings.fps}`}
-                  />
-                  <SpecCell
-                    label="Length"
-                    value={`${Number(job.outputMetadata.duration).toFixed(1)}s`}
-                  />
-                  <SpecCell
-                    label="Size"
-                    value={formatFileSize(job.outputMetadata.sizeBytes)}
-                  />
-                </div>
-              )}
-
-              {/* Filename Bar + Clean Single-Line Download CTA */}
-              <div className="flex items-center gap-2 pt-0.5">
-                <div
-                  title={job.outputFilename}
-                  className="flex-1 min-w-0 h-8 px-2.5 rounded-[4px] bg-elevated border border-border-subtle flex items-center gap-1.5"
-                >
-                  <FileVideo
-                    size={13}
-                    strokeWidth={1.75}
-                    className="text-text-muted shrink-0"
-                  />
-                  <span className="font-mono text-[11px] text-text-secondary truncate">
-                    {job.outputFilename}
-                  </span>
-                </div>
-                <a
-                  href={downloadHref}
-                  download={job.outputFilename}
-                  className="shrink-0 inline-flex items-center justify-center gap-1.5 h-8 px-3.5 rounded-[4px] bg-accent hover:bg-accent-hover text-text-primary text-[12px] font-medium whitespace-nowrap transition-colors duration-100"
-                >
-                  <Download size={13} strokeWidth={2} />
-                  Download
-                </a>
-              </div>
+              <a
+                href={downloadUrl}
+                download={`${(project?.title || 'export').replace(/[^a-z0-9_-]/gi, '_')}.mp4`}
+                className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-white text-[#09090b] text-[12px] font-semibold hover:bg-[#e4e4e7] transition-colors shrink-0"
+              >
+                <Download size={13} />
+                Download
+              </a>
             </div>
           )}
 
-          {/* Error or Cancelled State */}
-          {(requestError ||
-            job?.status === 'failed' ||
-            job?.status === 'cancelled') && (
+          {/* Error */}
+          {error && (
             <div
               role="alert"
-              className="rounded-[4px] bg-base border border-status-error/60 p-3 flex items-start gap-2 text-[11px] text-text-primary"
+              className="rounded-xl bg-red-500/10 border border-red-500/30 p-3 text-[12px] text-red-200 flex items-start gap-2"
             >
-              <AlertCircle
-                size={15}
-                className="text-status-error shrink-0 mt-0.5"
-              />
-              <div className="flex-1 break-words leading-snug">
-                {requestError || job?.error || 'Export failed.'}
-              </div>
-            </div>
-          )}
-
-          {/* Persisted Export History for this Project */}
-          {completedHistory.length > 0 && (
-            <div className="flex flex-col gap-1.5 border-t border-border-subtle pt-3">
-              <div className="text-[10px] font-mono uppercase tracking-wider text-text-muted">
-                Previous Exports
-              </div>
-              {completedHistory.map((item) => (
-                <div
-                  key={item.id}
-                  className="rounded-[4px] bg-base border border-border-subtle hover:border-border-default px-2.5 py-2 flex items-center justify-between gap-2.5 transition-colors"
-                >
-                  <div className="min-w-0 flex flex-col gap-0.5">
-                    <div
-                      title={item.outputFilename}
-                      className="text-[11px] font-mono text-text-primary truncate"
-                    >
-                      {item.outputFilename}
-                    </div>
-                    <div className="text-[10px] font-mono text-text-muted flex items-center gap-1.5 whitespace-nowrap">
-                      <span>{item.settings?.aspectRatio}</span>
-                      <span>&middot;</span>
-                      <span>{item.settings?.resolution}</span>
-                      {item.settings?.burnCaptions && (
-                        <>
-                          <span>&middot;</span>
-                          <span>CC</span>
-                        </>
-                      )}
-                      <span>&middot;</span>
-                      <span>{formatFileSize(item.outputMetadata?.sizeBytes)}</span>
-                    </div>
-                  </div>
-                  <a
-                    href={resolveExportDownloadUrl(item.downloadUrl)}
-                    download={item.outputFilename}
-                    className="shrink-0 inline-flex items-center gap-1 h-7 px-2.5 rounded-[4px] bg-interactive hover:bg-active border border-border-default text-[11px] font-medium text-text-primary whitespace-nowrap transition-colors"
-                  >
-                    <Download size={12} strokeWidth={1.75} />
-                    MP4
-                  </a>
-                </div>
-              ))}
+              <AlertCircle size={14} className="text-red-400 shrink-0 mt-0.5" />
+              <span className="break-words">{error}</span>
             </div>
           )}
         </div>
 
-        {/* Footer Actions */}
-        <footer className="px-4 py-2.5 bg-base border-t border-border-subtle flex items-center justify-between gap-2">
-          <span className="text-[10px] font-mono text-text-muted">
-            Center-crop fill &middot; AAC 48kHz
-          </span>
-
-          <div className="flex items-center gap-2">
-            {isActiveJob ? (
-              <Button variant="secondary" size="compact" onClick={handleCancel}>
-                Cancel Render
-              </Button>
+        {/* Footer */}
+        <footer className="px-5 py-3.5 border-t border-border-subtle bg-[#0d0d10] flex items-center justify-end gap-2">
+          <Button
+            variant="secondary"
+            size="standard"
+            disabled={isExporting}
+            onClick={onClose}
+          >
+            {downloadUrl ? 'Done' : 'Cancel'}
+          </Button>
+          <Button
+            variant="primary"
+            size="standard"
+            disabled={isExporting || clips.length === 0}
+            onClick={handleStartExport}
+          >
+            {isExporting ? (
+              <>
+                <Loader2 size={14} className="animate-spin" />
+                Rendering...
+              </>
             ) : (
               <>
-                <Button variant="ghost" size="compact" onClick={onClose}>
-                  Close
-                </Button>
-                <Button
-                  variant={isCompleted ? 'secondary' : 'primary'}
-                  size="compact"
-                  disabled={isSubmitting || project.clips.length === 0}
-                  onClick={handleStartExport}
-                >
-                  {isCompleted ? (
-                    <RotateCcw size={13} strokeWidth={1.75} />
-                  ) : (
-                    <Download size={13} strokeWidth={1.75} />
-                  )}
-                  {isCompleted ? 'Render Again' : 'Start Export'}
-                </Button>
+                <Download size={14} />
+                {downloadUrl ? 'Export again' : 'Export video'}
               </>
             )}
-          </div>
+          </Button>
         </footer>
       </div>
     </div>

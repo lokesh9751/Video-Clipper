@@ -1,37 +1,35 @@
 import { useEffect } from 'react';
 import { Keyboard, X } from 'lucide-react';
-import { Button } from '@/components/common/Button';
 
 const SHORTCUT_GROUPS = [
   {
-    title: 'Playback & Navigation',
+    title: 'Playback',
     items: [
-      { keys: ['Space', 'K'], label: 'Play / Pause preview' },
-      { keys: ['←', '→'], label: 'Step playhead 0.25s' },
-      { keys: ['Shift', '←/→'], label: 'Jump playhead 1.0s' },
-      { keys: ['Home', 'End'], label: 'Jump to sequence start / end' },
+      { keys: ['Space', 'K'], label: 'Play / Pause (restarts at end)' },
+      { keys: ['←', '→'], label: 'Nudge playhead 0.25s' },
+      { keys: ['Shift', '← / →'], label: 'Jump 1 second' },
+      { keys: ['Home', 'End'], label: 'Jump to start / end' },
       { keys: ['M'], label: 'Mute / Unmute monitor' },
-      { keys: ['C'], label: 'Toggle preview captions' },
     ],
   },
   {
     title: 'Timeline Editing',
     items: [
-      { keys: ['V'], label: 'Select tool' },
-      { keys: ['B'], label: 'Razor / Split tool' },
-      { keys: ['S'], label: 'Split clip at playhead' },
+      { keys: ['V'], label: 'Select & move tool' },
+      { keys: ['B'], label: 'Razor / Split tool (V, A, T)' },
+      { keys: ['S'], label: 'Split at playhead' },
       { keys: ['N'], label: 'Toggle 0.25s grid snap' },
-      { keys: ['Del'], label: 'Delete selected clip' },
-      { keys: ['Esc'], label: 'Clear selection / close modal' },
+      { keys: ['Del'], label: 'Delete selected item' },
     ],
   },
   {
-    title: 'Project & History',
+    title: 'Workspace',
     items: [
-      { keys: ['Ctrl', 'S'], label: 'Save project to MySQL' },
+      { keys: ['C'], label: 'Toggle preview captions' },
       { keys: ['Ctrl', 'Z'], label: 'Undo' },
       { keys: ['Ctrl', 'Y'], label: 'Redo' },
-      { keys: ['?'], label: 'Open / close shortcuts guide' },
+      { keys: ['Ctrl', 'S'], label: 'Save project' },
+      { keys: ['?'], label: 'Toggle this shortcuts panel' },
     ],
   },
 ];
@@ -40,10 +38,7 @@ export function ShortcutsModal({ isOpen, onClose }) {
   useEffect(() => {
     if (!isOpen) return undefined;
     const onKeyDown = (e) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      }
+      if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -55,52 +50,51 @@ export function ShortcutsModal({ isOpen, onClose }) {
     <div
       role="dialog"
       aria-modal="true"
-      aria-labelledby="shortcuts-modal-title"
+      aria-label="Keyboard shortcuts"
       onClick={onClose}
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-[2px] flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[480px] rounded-[4px] bg-elevated border border-border-default shadow-[var(--shadow-overlay)] flex flex-col overflow-hidden"
+        className="w-full max-w-[520px] rounded-2xl bg-[#111114] border border-white/10 shadow-[var(--shadow-overlay)] overflow-hidden flex flex-col"
       >
-        <header className="h-10 px-4 bg-base border-b border-border-subtle flex items-center justify-between gap-3">
+        <header className="h-12 px-5 border-b border-border-subtle flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <Keyboard size={14} strokeWidth={1.75} className="text-accent" />
-            <h2
-              id="shortcuts-modal-title"
-              className="text-[13px] font-semibold tracking-tight text-text-primary"
-            >
+            <Keyboard size={15} className="text-white" />
+            <h2 className="font-display text-[14px] font-semibold text-text-primary">
               Keyboard Shortcuts
             </h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close shortcuts dialog"
-            className="w-6 h-6 rounded-[3px] flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-interactive transition-colors"
+            aria-label="Close shortcuts"
+            className="h-7 w-7 rounded-lg text-text-secondary hover:text-text-primary hover:bg-interactive flex items-center justify-center cursor-pointer"
           >
-            <X size={15} strokeWidth={1.75} />
+            <X size={15} />
           </button>
         </header>
 
-        <div className="p-4 flex flex-col gap-4 max-h-[75vh] overflow-y-auto">
+        <div className="p-5 flex flex-col gap-5 max-h-[75vh] overflow-y-auto">
           {SHORTCUT_GROUPS.map((group) => (
-            <div key={group.title} className="flex flex-col gap-1.5">
-              <span className="text-[10px] font-mono uppercase tracking-wider text-text-muted">
+            <div key={group.title} className="flex flex-col gap-2">
+              <span className="text-[10px] font-mono uppercase text-text-muted">
                 {group.title}
               </span>
-              <div className="rounded-[4px] bg-base border border-border-subtle divide-y divide-border-subtle">
-                {group.items.map((item) => (
+              <div className="flex flex-col gap-1.5">
+                {group.items.map((row) => (
                   <div
-                    key={item.label}
-                    className="px-3 py-1.5 flex items-center justify-between gap-3 text-[12px]"
+                    key={row.label}
+                    className="flex items-center justify-between gap-3 py-1 px-2.5 rounded-lg bg-canvas border border-border-subtle"
                   >
-                    <span className="text-text-secondary">{item.label}</span>
+                    <span className="text-[12px] text-text-secondary">
+                      {row.label}
+                    </span>
                     <div className="flex items-center gap-1 shrink-0">
-                      {item.keys.map((k) => (
+                      {row.keys.map((k) => (
                         <kbd
                           key={k}
-                          className="px-1.5 py-0.5 rounded-[3px] bg-elevated border border-border-default text-[10px] font-mono text-text-primary"
+                          className="px-1.5 py-0.5 rounded-md bg-elevated border border-white/12 text-[10px] font-mono text-text-primary"
                         >
                           {k}
                         </kbd>
@@ -112,12 +106,6 @@ export function ShortcutsModal({ isOpen, onClose }) {
             </div>
           ))}
         </div>
-
-        <footer className="px-4 py-2.5 bg-base border-t border-border-subtle flex items-center justify-end">
-          <Button variant="secondary" size="compact" onClick={onClose}>
-            Done
-          </Button>
-        </footer>
       </div>
     </div>
   );

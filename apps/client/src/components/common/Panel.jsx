@@ -1,17 +1,24 @@
-export function Panel({ title, headerRight, children, className = '' }) {
+export function Panel({
+  title,
+  headerRight = null,
+  className = '',
+  children,
+}) {
   return (
-    <section className={`flex flex-col bg-base min-w-0 min-h-0 ${className}`}>
+    <aside
+      className={`bg-base border border-border-subtle rounded-xl flex flex-col min-h-0 overflow-hidden ${className}`}
+    >
       {title && (
-        <header className="h-8 shrink-0 flex items-center justify-between px-3 bg-elevated border-b border-border-subtle">
-          <h2 className="text-[11px] font-semibold uppercase tracking-wider text-text-secondary select-none">
+        <header className="h-10 px-3.5 shrink-0 border-b border-border-subtle flex items-center justify-between gap-2 bg-base">
+          <span className="font-display text-[12px] font-semibold tracking-tight text-text-primary truncate">
             {title}
-          </h2>
-          {headerRight && (
-            <div className="flex items-center gap-1">{headerRight}</div>
-          )}
+          </span>
+          {headerRight}
         </header>
       )}
-      <div className="flex-1 min-h-0 overflow-auto">{children}</div>
-    </section>
+      <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+        {children}
+      </div>
+    </aside>
   );
 }

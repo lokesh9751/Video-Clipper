@@ -2,22 +2,38 @@ import { Router } from 'express';
 import multer from 'multer';
 import path from 'node:path';
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { probeMedia } from '../services/ffprobe.js';
+import { requestFacecamDetect } from '../services/aiClient.js';
 import { pool } from '../database/db.js';
 
 const router = Router();
+const execFileAsync = promisify(execFile);
 
 const UPLOADS_DIR = path.resolve(import.meta.dirname, '../../uploads');
-const MAX_FILE_SIZE_BYTES = 500 * 1024 * 1024; // 500 MB dev limit
+const FFPROBE_BIN = process.env.FFPROBE_PATH || 'ffprobe';
+const MAX_FILE_SIZE_BYTES = 500 * 1024 * 1024;
+const MAX_AUDIO_SIZE_BYTES = 120 * 1024 * 1024;
 
-const ALLOWED_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.mkv']);
-const ALLOWED_MIME_TYPES = new Set([
+const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.mkv']);
+const ALLOWED_VIDEO_MIMES = new Set([
   'video/mp4',
   'video/quicktime',
   'video/webm',
   'video/x-matroska',
   'application/octet-stream',
+]);
+
+const ALLOWED_AUDIO_EXTENSIONS = new Set([
+  '.mp3',
+  '.wav',
+  '.m4a',
+  '.ogg',
+  '.aac',
+  '.flac',
 ]);
 
 const storage = multer.diskStorage({
@@ -29,21 +45,65 @@ const storage = multer.diskStorage({
   },
 });
 
-const upload = multer({
+const uploadVideo = multer({
   storage,
   limits: { fileSize: MAX_FILE_SIZE_BYTES },
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
-    if (!ALLOWED_EXTENSIONS.has(ext) || !ALLOWED_MIME_TYPES.has(file.mimetype)) {
+    if (!ALLOWED_VIDEO_EXTENSIONS.has(ext) || !ALLOWED_VIDEO_MIMES.has(file.mimetype)) {
+      return cb(
+        new Error('Unsupported video format. Allowed types: MP4, MOV, WebM, MKV.')
+      );
+    }
+    cb(null, true);
+  },
+});
+
+const uploadAudio = multer({
+  storage,
+  limits: { fileSize: MAX_AUDIO_SIZE_BYTES },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (!ALLOWED_AUDIO_EXTENSIONS.has(ext)) {
       return cb(
         new Error(
-          'Unsupported video format. Allowed types: MP4, MOV, WebM, MKV.'
+          'Unsupported audio format. Allowed types: MP3, WAV, M4A, OGG, AAC, FLAC.'
         )
       );
     }
     cb(null, true);
   },
 });
+
+async function probeAudioOnly(filePath) {
+  const { stdout } = await execFileAsync(
+    FFPROBE_BIN,
+    ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', filePath],
+    { timeout: 15000, maxBuffer: 1024 * 1024 * 5 }
+  );
+  const parsed = JSON.parse(stdout);
+  const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+  const format = parsed.format || {};
+  const audioStream = streams.find((s) => s.codec_type === 'audio');
+  if (!audioStream) {
+    throw new Error('Uploaded file has no readable audio stream.');
+  }
+
+  return {
+    duration:
+      Math.round(Number(format.duration ?? audioStream.duration ?? 0) * 1000) /
+      1000,
+    width: 0,
+    height: 0,
+    fps: null,
+    videoCodec: 'none',
+    audioCodec: audioStream.codec_name || 'audio',
+    hasAudio: true,
+    bitrate: format.bit_rate ? Number(format.bit_rate) : null,
+    sizeBytes: format.size ? Number(format.size) : null,
+    formatName: format.format_name || 'audio',
+  };
+}
 
 function mapAssetRow(row) {
   return {
@@ -131,9 +191,9 @@ router.get('/', async (req, res) => {
   }
 });
 
-// POST /api/v1/assets/upload
+// POST /api/v1/assets/upload (Video)
 router.post('/upload', (req, res) => {
-  upload.single('video')(req, res, async (uploadErr) => {
+  uploadVideo.single('video')(req, res, async (uploadErr) => {
     if (uploadErr) {
       if (uploadErr.code === 'LIMIT_FILE_SIZE') {
         return res.status(413).json({
@@ -174,6 +234,90 @@ router.post('/upload', (req, res) => {
       });
     }
   });
+});
+
+// POST /api/v1/assets/upload-audio (External Audio / Music / SFX)
+router.post('/upload-audio', (req, res) => {
+  uploadAudio.single('audio')(req, res, async (uploadErr) => {
+    if (uploadErr) {
+      if (uploadErr.code === 'LIMIT_FILE_SIZE') {
+        return res.status(413).json({
+          error: 'Audio file exceeds the 120 MB upload limit.',
+        });
+      }
+      return res.status(400).json({ error: uploadErr.message });
+    }
+
+    if (!req.file) {
+      return res.status(400).json({ error: 'No audio file was provided.' });
+    }
+
+    try {
+      const metadata = await probeAudioOnly(req.file.path);
+      const assetId = path.parse(req.file.filename).name;
+      const ext = path.extname(req.file.filename).toLowerCase();
+      const mimeType =
+        req.file.mimetype && req.file.mimetype.startsWith('audio/')
+          ? req.file.mimetype
+          : ext === '.wav'
+            ? 'audio/wav'
+            : ext === '.ogg'
+              ? 'audio/ogg'
+              : ext === '.m4a'
+                ? 'audio/mp4'
+                : 'audio/mpeg';
+
+      const asset = {
+        assetId,
+        name: req.file.originalname,
+        filename: req.file.filename,
+        mimeType,
+        url: `/uploads/${req.file.filename}`,
+        ...metadata,
+        sizeBytes: metadata.sizeBytes ?? req.file.size,
+        uploadedAt: new Date().toISOString(),
+      };
+
+      await saveAssetToDb(asset);
+      const projectId = req.body?.projectId ? String(req.body.projectId) : null;
+      await linkAssetToProject(projectId, assetId);
+
+      return res.status(201).json({ asset });
+    } catch (probeErr) {
+      await fs.unlink(req.file.path).catch(() => {});
+      return res.status(422).json({
+        error: probeErr.message || 'Could not extract audio metadata.',
+      });
+    }
+  });
+});
+
+// POST /api/v1/assets/:assetId/detect-facecam
+router.post('/:assetId/detect-facecam', async (req, res) => {
+  try {
+    const [rows] = await pool.query(
+      'SELECT asset_id, filename FROM assets WHERE asset_id = ?',
+      [req.params.assetId]
+    );
+    if (rows.length === 0) {
+      return res.status(404).json({ error: 'Source asset not found.' });
+    }
+
+    const safeName = path.basename(rows[0].filename || '');
+    const fullPath = path.join(UPLOADS_DIR, safeName);
+    if (!fsSync.existsSync(fullPath)) {
+      return res.status(404).json({ error: 'Source file is missing on disk.' });
+    }
+
+    const detection = await requestFacecamDetect({ filePath: fullPath });
+    return res.json({ detection });
+  } catch (err) {
+    return res.status(502).json({
+      error:
+        err.message ||
+        'Facecam detection failed. Confirm `npm run dev:ai` is running.',
+    });
+  }
 });
 
 export default router;

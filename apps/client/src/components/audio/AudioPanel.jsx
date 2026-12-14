@@ -1,175 +1,216 @@
+import { useRef, useState } from 'react';
 import {
+  AlertCircle,
   AudioLines,
-  RotateCcw,
-  Volume1,
-  Volume2,
-  VolumeX,
+  Loader2,
+  Music,
+  Pause,
+  Play,
+  Plus,
+  Trash2,
+  Upload,
 } from 'lucide-react';
-import { getClipDuration } from '@clipper/editor-core';
 import { Button } from '@/components/common/Button';
-
-function VolumeIcon({ volume, muted }) {
-  if (muted || volume <= 0) {
-    return <VolumeX size={13} strokeWidth={1.75} className="text-status-error" />;
-  }
-  if (volume < 0.5) {
-    return <Volume1 size={13} strokeWidth={1.75} className="text-text-secondary" />;
-  }
-  return <Volume2 size={13} strokeWidth={1.75} className="text-text-secondary" />;
-}
+import {
+  ALLOWED_AUDIO_EXTENSIONS,
+  resolveMediaUrl,
+  uploadAudioAsset,
+} from '@/services/assetsApi';
+import { formatDuration } from '@/utils/formatters';
 
 export function AudioPanel({
-  project,
-  selectedClipId,
-  isPreviewMuted,
-  onTogglePreviewMute,
-  onSelectClip,
-  onSeek,
-  onUpdateClipAudio,
-  onResetAllAudio,
+  projectId,
+  audioAssets = [],
+  onAudioAssetAdded,
+  onAddExternalAudioToTimeline,
+  onDeleteAsset,
 }) {
-  const clips = Array.isArray(project.clips) ? project.clips : [];
+  const fileInputRef = useRef(null);
+  const previewAudioRef = useRef(null);
 
-  const hasCustomAudio = clips.some(
-    (c) => Boolean(c.muted) || (c.volume != null && Number(c.volume) !== 1)
-  );
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [isUploading, setIsUploading] = useState(false);
+  const [error, setError] = useState(null);
+  const [playingAssetId, setPlayingAssetId] = useState(null);
+
+  const handleUploadFile = async (file) => {
+    if (!file || isUploading) return;
+    setIsUploading(true);
+    setError(null);
+    try {
+      const asset = await uploadAudioAsset(file, { projectId });
+      onAudioAssetAdded?.(asset);
+    } catch (err) {
+      setError(err.message || 'Could not upload audio file.');
+    } finally {
+      setIsUploading(false);
+    }
+  };
+
+  const toggleAudition = (asset) => {
+    const el = previewAudioRef.current;
+    if (!el) return;
+
+    if (playingAssetId === asset.assetId) {
+      el.pause();
+      setPlayingAssetId(null);
+      return;
+    }
+
+    el.src = resolveMediaUrl(asset.url);
+    el.currentTime = 0;
+    el.play()
+      .then(() => setPlayingAssetId(asset.assetId))
+      .catch(() => setPlayingAssetId(null));
+  };
 
   return (
     <div className="h-full flex flex-col min-h-0">
-      {/* Master Monitor Controls */}
-      <div className="p-3 border-b border-border-subtle flex flex-col gap-2 shrink-0">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-[10px] font-mono uppercase text-text-muted">
-            Monitor Output
+      <audio
+        ref={previewAudioRef}
+        onEnded={() => setPlayingAssetId(null)}
+        className="hidden"
+      />
+
+      {/* Upload External Audio Dropzone */}
+      <div className="p-3 border-b border-border-subtle flex flex-col gap-2.5 shrink-0">
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept={ALLOWED_AUDIO_EXTENSIONS.join(',')}
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) handleUploadFile(file);
+            e.target.value = '';
+          }}
+          className="hidden"
+        />
+
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIsDraggingOver(true);
+          }}
+          onDragLeave={() => setIsDraggingOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDraggingOver(false);
+            const file = e.dataTransfer.files?.[0];
+            if (file) handleUploadFile(file);
+          }}
+          onClick={() => !isUploading && fileInputRef.current?.click()}
+          className={`rounded-xl border border-dashed p-3.5 text-center flex flex-col items-center gap-1.5 transition-colors cursor-pointer ${
+            isDraggingOver
+              ? 'bg-emerald-500/10 border-emerald-400'
+              : 'bg-canvas border-border-default hover:border-border-strong'
+          }`}
+        >
+          {isUploading ? (
+            <Loader2 size={16} className="animate-spin text-white" />
+          ) : (
+            <Upload size={15} className="text-emerald-300" />
+          )}
+          <span className="text-[12px] font-medium text-text-primary">
+            {isUploading ? 'Uploading audio...' : 'Import external audio / music'}
           </span>
-          <span className="text-[10px] font-mono text-text-secondary">
-            {clips.length} clip{clips.length === 1 ? '' : 's'}
+          <span className="text-[11px] text-text-muted">
+            MP3, WAV, M4A, OGG, AAC, FLAC
           </span>
         </div>
 
-        <div className="flex items-center gap-1.5">
-          <Button
-            variant={isPreviewMuted ? 'toggleActive' : 'secondary'}
-            size="compact"
-            className="flex-1 justify-center"
-            onClick={onTogglePreviewMute}
-            title="Mute or unmute preview monitor (M)"
-          >
-            {isPreviewMuted ? (
-              <VolumeX size={13} strokeWidth={1.75} />
-            ) : (
-              <Volume2 size={13} strokeWidth={1.75} />
-            )}
-            {isPreviewMuted ? 'Monitor Muted' : 'Mute Monitor'}
-          </Button>
+        <p className="text-[11px] text-text-muted leading-snug">
+          Click any audio clip directly on the timeline to adjust speed, pitch, fade in/out, and volume.
+        </p>
 
-          <Button
-            variant="ghost"
-            size="icon"
-            disabled={!hasCustomAudio}
-            onClick={onResetAllAudio}
-            title="Reset all clip volumes to 100%"
+        {error && (
+          <div
+            role="alert"
+            className="rounded-xl bg-red-500/10 border border-red-500/30 p-2 text-[11px] text-red-200 flex items-start gap-1.5"
           >
-            <RotateCcw size={13} strokeWidth={1.75} />
-          </Button>
-        </div>
+            <AlertCircle size={13} className="text-red-400 shrink-0 mt-0.5" />
+            <span>{error}</span>
+          </div>
+        )}
       </div>
 
-      {/* Per-Clip Mixer List */}
-      <div className="flex-1 min-h-0 overflow-y-auto p-2 flex flex-col gap-1.5">
-        {clips.length === 0 ? (
+      {/* External Audio Library List */}
+      <div className="flex-1 min-h-0 overflow-y-auto p-2.5 flex flex-col gap-2">
+        {audioAssets.length === 0 ? (
           <div className="flex-1 flex flex-col items-center justify-center text-center p-4 gap-2">
-            <div className="h-8 w-8 rounded-[4px] bg-base border border-border-subtle flex items-center justify-center text-text-muted">
-              <AudioLines size={16} strokeWidth={1.75} />
+            <div className="h-9 w-9 rounded-xl bg-elevated border border-border-subtle flex items-center justify-center text-text-muted">
+              <Music size={16} />
             </div>
             <p className="text-[12px] font-medium text-text-primary">
-              No timeline audio tracks
+              No external audio added
             </p>
-            <p className="text-[11px] text-text-secondary max-w-[210px]">
-              Add clips to V1 to adjust per-clip volume levels and mute segments individually.
+            <p className="text-[11px] text-text-secondary max-w-[220px]">
+              Import background music, voiceovers, or sound effects and drop them onto your timeline.
             </p>
           </div>
         ) : (
-          clips.map((clip, idx) => {
-            const asset = project.assets?.[clip.assetId];
-            const hasAudio = asset?.hasAudio !== false;
-            const volume = clip.volume != null ? Number(clip.volume) : 1;
-            const muted = Boolean(clip.muted);
-            const pct = Math.round(volume * 100);
-            const isSelected = clip.id === selectedClipId;
-
+          audioAssets.map((asset) => {
+            const isAuditioning = playingAssetId === asset.assetId;
             return (
               <div
-                key={clip.id}
-                onClick={() => {
-                  onSelectClip(clip.id);
-                  onSeek(Number(clip.timelineStart) || 0);
-                }}
-                className={`rounded-[4px] border p-2.5 flex flex-col gap-2 cursor-pointer transition-colors ${
-                  isSelected
-                    ? 'bg-active border-accent'
-                    : 'bg-base border-border-subtle hover:border-border-default'
-                }`}
+                key={asset.assetId}
+                className="rounded-xl border border-border-subtle hover:border-border-strong bg-canvas p-2.5 flex items-center justify-between gap-2 transition-colors"
               >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="min-w-0 flex items-center gap-1.5">
-                    <span className="text-[10px] font-mono text-text-muted shrink-0">
-                      #{idx + 1}
-                    </span>
+                <div className="flex items-center gap-2 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => toggleAudition(asset)}
+                    title={isAuditioning ? 'Stop preview' : 'Preview audio'}
+                    className={`h-8 w-8 rounded-lg border flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                      isAuditioning
+                        ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300'
+                        : 'bg-elevated border-border-subtle text-text-secondary hover:text-white'
+                    }`}
+                  >
+                    {isAuditioning ? <Pause size={13} /> : <Play size={13} />}
+                  </button>
+
+                  <div className="min-w-0 flex flex-col gap-0.5">
                     <span
-                      title={clip.title}
-                      className="text-[11px] font-medium text-text-primary truncate"
+                      title={asset.name}
+                      className="text-[12px] font-medium text-text-primary truncate"
                     >
-                      {clip.title}
+                      {asset.name}
+                    </span>
+                    <span className="text-[11px] text-text-muted tabular-nums flex items-center gap-1.5">
+                      <AudioLines size={10} className="text-emerald-400" />
+                      {formatDuration(asset.duration)}
                     </span>
                   </div>
-                  <span className="tabular-timecode text-[10px] text-text-muted shrink-0">
-                    {getClipDuration(clip).toFixed(1)}s
-                  </span>
                 </div>
 
-                {!hasAudio ? (
-                  <div className="text-[10px] font-mono text-text-muted">
-                    No audio stream in source file
-                  </div>
-                ) : (
-                  <div
-                    className="flex items-center gap-2"
-                    onClick={(e) => e.stopPropagation()}
+                <div className="flex items-center gap-1 shrink-0">
+                  <Button
+                    variant="secondary"
+                    size="compact"
+                    onClick={() => onAddExternalAudioToTimeline?.(asset)}
+                    title="Add audio to timeline at playhead"
                   >
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onUpdateClipAudio(clip.id, { muted: !muted })
-                      }
-                      title={muted ? 'Unmute clip' : 'Mute clip'}
-                      className="w-6 h-6 rounded-[3px] bg-elevated border border-border-subtle hover:border-border-strong flex items-center justify-center shrink-0 transition-colors"
-                    >
-                      <VolumeIcon volume={volume} muted={muted} />
-                    </button>
-
-                    <input
-                      type="range"
-                      min={0}
-                      max={100}
-                      step={1}
-                      value={muted ? 0 : pct}
-                      aria-label={`Volume for ${clip.title}`}
-                      onChange={(e) => {
-                        const nextVol = Number(e.target.value) / 100;
-                        onUpdateClipAudio(clip.id, {
-                          volume: nextVol,
-                          muted: nextVol === 0,
-                        });
+                    <Plus size={12} />
+                    Add
+                  </Button>
+                  {onDeleteAsset && (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      onClick={() => {
+                        if (isAuditioning) {
+                          previewAudioRef.current?.pause();
+                          setPlayingAssetId(null);
+                        }
+                        onDeleteAsset(asset.assetId);
                       }}
-                      className="flex-1 h-1 accent-accent cursor-pointer"
-                    />
-
-                    <span className="tabular-timecode text-[10px] text-text-secondary w-8 text-right shrink-0">
-                      {muted ? 'MUTE' : `${pct}%`}
-                    </span>
-                  </div>
-                )}
+                      title="Delete audio file"
+                      className="text-text-muted hover:text-red-400 hover:bg-red-500/10"
+                    >
+                      <Trash2 size={13} />
+                    </Button>
+                  )}
+                </div>
               </div>
             );
           })

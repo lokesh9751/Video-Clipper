@@ -90,3 +90,51 @@ export function uploadVideoAsset(file, { projectId, onProgress } = {}) {
     xhr.send(formData);
   });
 }
+
+export const ALLOWED_AUDIO_EXTENSIONS = [
+  '.mp3',
+  '.wav',
+  '.m4a',
+  '.ogg',
+  '.aac',
+  '.flac',
+];
+
+export function isAudioOnlyAsset(asset) {
+  if (!asset) return false;
+  if (String(asset.mimeType || '').toLowerCase().startsWith('audio/')) return true;
+  if (String(asset.videoCodec || '').toLowerCase() === 'none') return true;
+  return Number(asset.width || 0) === 0 && Number(asset.height || 0) === 0 && Boolean(asset.hasAudio);
+}
+
+export async function uploadAudioAsset(file, { projectId = null } = {}) {
+  const base =
+    import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000/api/v1';
+  const form = new FormData();
+  form.append('audio', file);
+  if (projectId) form.append('projectId', projectId);
+
+  const res = await fetch(`${base}/assets/upload-audio`, {
+    method: 'POST',
+    body: form,
+  });
+  const payload = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(payload?.error || `Audio upload failed (${res.status}).`);
+  }
+  return payload.asset;
+}
+
+export async function detectAssetFacecam(assetId) {
+  const base =
+    import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000/api/v1';
+  const res = await fetch(
+    `${base}/assets/${encodeURIComponent(assetId)}/detect-facecam`,
+    { method: 'POST' }
+  );
+  const payload = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(payload?.error || `Facecam detection failed (${res.status}).`);
+  }
+  return payload.detection;
+}

@@ -94,24 +94,26 @@ export function CaptionStyleControls({
     applyTemplate(base);
   };
 
+  const wordSpacingVal = Number(theme.wordSpacing ?? 0.36);
+
   return (
     <div className="flex-1 min-h-0 overflow-y-auto p-3 flex flex-col gap-4">
       {/* Apply to All Captions — Granular Setting Selector */}
       <div className="rounded-xl bg-canvas border border-border-subtle p-2.5 flex flex-col gap-2">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-[11px] font-semibold text-text-primary">
+          <span className="font-display text-[12px] font-semibold text-text-primary">
             Apply changes to all captions
           </span>
           <button
             type="button"
             onClick={() => toggleAllSync(!allEnabled)}
-            className="text-[10px] font-mono text-amber-300 hover:text-amber-200 cursor-pointer"
+            className="text-[11px] font-medium text-amber-300 hover:text-amber-200 cursor-pointer"
           >
             {allEnabled ? 'Uncheck all' : 'Select all'}
           </button>
         </div>
 
-        <p className="text-[10px] leading-snug text-text-muted">
+        <p className="text-[11px] leading-snug text-text-muted">
           Checked settings sync across all captions. Unchecked settings only change the selected caption.
         </p>
 
@@ -141,7 +143,7 @@ export function CaptionStyleControls({
         </div>
 
         {!allEnabled && (
-          <div className="flex items-center justify-between gap-2 pt-1 border-t border-border-subtle text-[10px] font-mono">
+          <div className="flex items-center justify-between gap-2 pt-1 border-t border-border-subtle text-[11px]">
             {targetCaption ? (
               <span className="text-amber-300 truncate">
                 Editing: &ldquo;{targetCaption.text}&rdquo;
@@ -169,14 +171,14 @@ export function CaptionStyleControls({
       {/* 1. Template Picker Grid */}
       <div className="flex flex-col gap-2">
         <div className="flex items-center justify-between">
-          <span className="text-[10px] font-mono uppercase text-text-muted">
-            Caption Templates
+          <span className="font-display text-[12px] font-semibold text-text-secondary tracking-tight">
+            Caption templates
           </span>
           <button
             type="button"
             onClick={resetStyle}
             title="Reset caption style and position"
-            className="text-[10px] text-text-muted hover:text-text-primary flex items-center gap-1 cursor-pointer"
+            className="text-[11px] text-text-muted hover:text-text-primary flex items-center gap-1 cursor-pointer"
           >
             <RotateCcw size={10} />
             Reset
@@ -199,7 +201,7 @@ export function CaptionStyleControls({
               >
                 <div className="h-12 w-full rounded-lg bg-[#141418] border border-white/[0.05] flex items-center justify-center px-1.5 relative overflow-hidden">
                   {tpl.badge && (
-                    <span className="absolute top-1 left-1 px-1 py-0.2 rounded bg-amber-400/20 border border-amber-400/40 text-[8px] font-mono font-bold text-amber-300">
+                    <span className="absolute top-1 left-1 px-1.5 py-0.2 rounded bg-amber-400/20 border border-amber-400/40 text-[9px] font-semibold text-amber-300">
                       {tpl.badge}
                     </span>
                   )}
@@ -285,9 +287,9 @@ export function CaptionStyleControls({
         )}
       </div>
 
-      {/* 3. Font & Size */}
+      {/* 3. Typography, Size & Word Spacing */}
       <div className="flex flex-col gap-2.5 pt-3 border-t border-border-subtle">
-        <span className="text-[10px] font-mono uppercase text-text-muted">
+        <span className="font-display text-[12px] font-semibold text-text-secondary tracking-tight">
           Typography
         </span>
 
@@ -350,7 +352,7 @@ export function CaptionStyleControls({
             type="button"
             onClick={() => patchTheme({ uppercase: !theme.uppercase })}
             title="Uppercase"
-            className={`h-8 rounded-lg border text-[11px] font-mono font-bold flex items-center justify-center transition-colors cursor-pointer ${
+            className={`h-8 rounded-lg border text-[11px] font-bold flex items-center justify-center transition-colors cursor-pointer ${
               theme.uppercase
                 ? 'bg-white text-[#09090b] border-white'
                 : 'bg-elevated text-text-secondary border-border-subtle hover:border-border-strong'
@@ -365,7 +367,7 @@ export function CaptionStyleControls({
             <span className="text-text-secondary">
               Size (or drag corners on video)
             </span>
-            <span className="tabular-timecode text-text-primary">
+            <span className="tabular-nums font-medium text-text-primary">
               {theme.fontSize}px
             </span>
           </div>
@@ -378,12 +380,32 @@ export function CaptionStyleControls({
             onChange={(e) => patchTheme({ fontSize: Number(e.target.value) })}
           />
         </label>
+
+        {/* Word Spacing Slider */}
+        <label className="flex flex-col gap-1">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="text-text-secondary">Word spacing</span>
+            <span className="tabular-nums font-medium text-text-primary">
+              {Math.round((wordSpacingVal / 0.36) * 100)}%
+            </span>
+          </div>
+          <input
+            type="range"
+            min={0.18}
+            max={0.9}
+            step={0.02}
+            value={wordSpacingVal}
+            onChange={(e) =>
+              patchTheme({ wordSpacing: Number(e.target.value) })
+            }
+          />
+        </label>
       </div>
 
       {/* 4. Text Color & Background Color */}
       <div className="flex flex-col gap-3 pt-3 border-t border-border-subtle">
-        <span className="text-[10px] font-mono uppercase text-text-muted">
-          Colors &amp; Background
+        <span className="font-display text-[12px] font-semibold text-text-secondary tracking-tight">
+          Colors &amp; background
         </span>
 
         <div className="flex flex-col gap-1.5">
@@ -438,9 +460,11 @@ export function CaptionStyleControls({
 
           {theme.bgEnabled && (
             <label className="flex flex-col gap-1">
-              <div className="flex items-center justify-between text-[10px] text-text-secondary">
+              <div className="flex items-center justify-between text-[11px] text-text-secondary">
                 <span>Background opacity</span>
-                <span className="tabular-timecode">{theme.bgOpacity ?? 80}%</span>
+                <span className="tabular-nums font-medium">
+                  {theme.bgOpacity ?? 80}%
+                </span>
               </div>
               <input
                 type="range"
@@ -470,11 +494,11 @@ export function CaptionStyleControls({
       {/* 5. Position Presets + Direct Drag Sync */}
       <div className="flex flex-col gap-1.5 pt-3 border-t border-border-subtle">
         <div className="flex items-center justify-between">
-          <span className="text-[10px] font-mono uppercase text-text-muted">
+          <span className="font-display text-[12px] font-semibold text-text-secondary tracking-tight">
             Position (or drag on preview)
           </span>
           {theme.x != null && theme.y != null && (
-            <span className="tabular-timecode text-[10px] text-text-muted">
+            <span className="tabular-nums text-[11px] text-text-muted">
               {Math.round(theme.x)}%, {Math.round(theme.y)}%
             </span>
           )}

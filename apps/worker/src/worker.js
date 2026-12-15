@@ -19,6 +19,7 @@ const EXPORT_QUEUE_NAME = 'video-exports';
 const EXPORT_CANCEL_CHANNEL = 'clipper:export:cancel';
 const FFMPEG_BIN = process.env.FFMPEG_PATH || 'ffmpeg';
 const UPLOADS_DIR = path.resolve(import.meta.dirname, '../../api/uploads');
+const OVERLAYS_ROOT = path.join(UPLOADS_DIR, 'export-overlays');
 
 const redisConnection = {
   host: process.env.REDIS_HOST || '127.0.0.1',
@@ -128,12 +129,25 @@ const worker = new Worker(
     );
 
     let tempAssPath = null;
+    let overlayDir = null;
+    let overlayConcatPath = null;
+
+    if (exportSettings?.overlayId) {
+      const safeOverlayId = path.basename(String(exportSettings.overlayId));
+      const candidateDir = path.join(OVERLAYS_ROOT, safeOverlayId);
+      const candidateConcat = path.join(candidateDir, 'concat.txt');
+      if (fs.existsSync(candidateConcat)) {
+        overlayDir = candidateDir;
+        overlayConcatPath = candidateConcat;
+      }
+    }
 
     try {
       const plan = buildCustomExportPlan({
         project,
         exportSettings,
         outputPath,
+        overlayConcatPath,
         resolveAssetPath: (asset) => {
           const safeName = path.basename(asset.filename || '');
           if (!safeName) return null;
@@ -143,33 +157,37 @@ const worker = new Worker(
       });
 
       let ffmpegArgs = plan.args;
-      const validCaptions = (project.captions || []).filter(
-        (c) =>
-          String(c?.text || '').trim().length > 0 &&
-          Number(c.end) > Number(c.start)
-      );
-      const validOverlays = (project.textOverlays || []).filter(
-        (o) =>
-          String(o?.text || '').trim().length > 0 &&
-          Number(o.end) > Number(o.start)
-      );
 
-      if (validCaptions.length > 0 || validOverlays.length > 0) {
-        tempAssPath = await writeTempAssFile(
-          exportId,
-          validCaptions,
-          {
-            ...plan.settings,
-            captionStyle:
-              project.settings?.captionTheme?.templateId ||
-              project.settings?.captionStyle ||
-              exportSettings?.captionStyle ||
-              'box',
-            captionTheme: project.settings?.captionTheme || null,
-          },
-          validOverlays
+      // Only fall back to .ass if no WYSIWYG canvas overlay bundle was supplied
+      if (!overlayConcatPath) {
+        const validCaptions = (project.captions || []).filter(
+          (c) =>
+            String(c?.text || '').trim().length > 0 &&
+            Number(c.end) > Number(c.start)
         );
-        ffmpegArgs = applyAssFilterToFfmpegArgs(plan.args, tempAssPath);
+        const validOverlays = (project.textOverlays || []).filter(
+          (o) =>
+            String(o?.text || '').trim().length > 0 &&
+            Number(o.end) > Number(o.start)
+        );
+
+        if (validCaptions.length > 0 || validOverlays.length > 0) {
+          tempAssPath = await writeTempAssFile(
+            exportId,
+            validCaptions,
+            {
+              ...plan.settings,
+              captionStyle:
+                project.settings?.captionTheme?.templateId ||
+                project.settings?.captionStyle ||
+                exportSettings?.captionStyle ||
+                'box',
+              captionTheme: project.settings?.captionTheme || null,
+            },
+            validOverlays
+          );
+          ffmpegArgs = applyAssFilterToFfmpegArgs(plan.args, tempAssPath);
+        }
       }
 
       const result = await runFfmpeg({
@@ -221,6 +239,9 @@ const worker = new Worker(
       throw err;
     } finally {
       await cleanupTempFile(tempAssPath);
+      if (overlayDir) {
+        await fsp.rm(overlayDir, { recursive: true, force: true }).catch(() => {});
+      }
       cancelledIds.delete(exportId);
     }
   },

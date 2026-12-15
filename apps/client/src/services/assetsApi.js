@@ -138,3 +138,40 @@ export async function detectAssetFacecam(assetId) {
   }
   return payload.detection;
 }
+
+export async function extractFacecamAsset(
+  assetId,
+  {
+    box,
+    projectId = null,
+    name = null,
+    startTime = null,
+    endTime = null,
+    includeAudio = false,
+  }
+) {
+  const base =
+    import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000/api/v1';
+  const res = await fetch(
+    `${base}/assets/${encodeURIComponent(assetId)}/extract-facecam`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        box,
+        projectId,
+        name,
+        startTime,
+        endTime,
+        includeAudio,
+      }),
+    }
+  );
+  const payload = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(
+      payload?.error || `Could not extract facecam asset (${res.status}).`
+    );
+  }
+  return payload.asset;
+}

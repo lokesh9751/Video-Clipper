@@ -12,6 +12,7 @@ import {
   Loader2,
   Redo2,
   Save,
+  ScanFace,
   Sparkles,
   Type,
   Undo2,
@@ -35,14 +36,23 @@ import { Panel } from '@/components/common/Panel';
 import { ShortcutsModal } from '@/components/common/ShortcutsModal';
 import { MediaBin } from '@/components/media/MediaBin';
 import { AiFeaturesPanel } from '@/components/ai/AiFeaturesPanel';
-import { CropPanel } from '@/components/crop/CropPanel';
+import { CropModal } from '@/components/crop/CropModal';
+import {
+  DEFAULT_FACECAM_CONFIG,
+  FacecamModal,
+  buildFacecamLayoutRects,
+} from '@/components/facecam/FacecamModal';
 import { ClipReviewModal } from '@/components/ai/ClipReviewModal';
 import { TextOverlayPanel } from '@/components/text/TextOverlayPanel';
 import { AudioPanel } from '@/components/audio/AudioPanel';
 import { VideoPreview } from '@/components/video-player/VideoPreview';
 import { Timeline } from '@/components/timeline/Timeline';
 import { ExportModal } from '@/components/export/ExportModal';
-import { fetchAssets, isAudioOnlyAsset } from '@/services/assetsApi';
+import {
+  extractFacecamAsset,
+  fetchAssets,
+  isAudioOnlyAsset,
+} from '@/services/assetsApi';
 import {
   createProject,
   getProject,
@@ -50,6 +60,7 @@ import {
 } from '@/services/projectsApi';
 import { getTranscript } from '@/services/transcriptsApi';
 import {
+  chunkCaptionsByMaxWords,
   resolveCaptionSyncSettings,
   splitCaptionPatchBySync,
 } from '@/utils/captionStyles';
@@ -59,6 +70,7 @@ const RAIL_ITEMS = [
   { id: 'media', label: 'Media', icon: Film },
   { id: 'ai', label: 'AI Features', icon: Sparkles },
   { id: 'crop', label: 'Crop', icon: Crop },
+  { id: 'facecam', label: 'Facecam', icon: ScanFace },
   { id: 'text', label: 'Text', icon: Type },
   { id: 'audio', label: 'Audio', icon: AudioLines },
 ];
@@ -396,8 +408,9 @@ export default function EditorPage() {
   const [timelineTime, setTimelineTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isExportOpen, setIsExportOpen] = useState(false);
+  const [isCropModalOpen, setIsCropModalOpen] = useState(false);
+  const [isFacecamModalOpen, setIsFacecamModalOpen] = useState(false);
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
-  const [isDetectingFacecam, setIsDetectingFacecam] = useState(false);
 
   const [reviewTarget, setReviewTarget] = useState(null);
   const [reviewSegments, setReviewSegments] = useState([]);
@@ -798,64 +811,229 @@ export default function EditorPage() {
     [commitProject, timelineTime]
   );
 
+  // Pure Cropping Handler (never alters Facecam layerRect)
   const handleApplyCrop = useCallback(
     (nextCrop, { applyToAll = false, clipId = null } = {}) => {
+      const isReset = !nextCrop || nextCrop.mode === 'fill';
+
       commitProject((prev) => {
         if (applyToAll || !clipId) {
           return {
             ...prev,
             settings: {
               ...(prev.settings || {}),
-              cropLayout: nextCrop,
+              cropLayout: isReset ? null : nextCrop,
             },
             clips: (prev.clips || []).map((c) => {
+              if (c.role === 'facecam') return c;
               const { crop: _cleared, ...rest } = c;
               return rest;
             }),
           };
         }
+
         return {
           ...prev,
-          clips: (prev.clips || []).map((c) =>
-            c.id === clipId ? { ...c, crop: nextCrop } : c
-          ),
+          clips: (prev.clips || []).map((c) => {
+            if (c.id !== clipId) return c;
+            if (isReset) {
+              const { crop: _cleared, ...rest } = c;
+              return rest;
+            }
+            return { ...c, crop: nextCrop };
+          }),
         };
       });
     },
     [commitProject]
   );
 
-  // One-click Auto Facecam directly from the Timeline Video Clip Bar
-  const handleAutoDetectClipFacecam = useCallback(
-    async (clip) => {
-      if (!clip || isDetectingFacecam) return;
-      const asset = projectRef.current.assets?.[clip.assetId];
-      if (!asset) return;
+  // Optional: Save a cropped copy of the clip directly to Media Bin
+  const handleCreateCroppedAsset = useCallback(
+    async ({ asset, clip = null, box }) => {
+      if (!asset || !box) return null;
 
-      setIsDetectingFacecam(true);
-      try {
-        const result = await detectVideoFacecam(asset, {
-          sampleStart: clip.sourceStart ?? 0,
-          sampleEnd: clip.sourceEnd ?? asset.duration,
-        });
-        handleApplyCrop(
-          {
-            mode: 'split',
-            splitRatio: result.splitRatio ?? 0.36,
-            facecam: result.facecam,
-            gameplay: result.gameplay,
-          },
-          { applyToAll: false, clipId: clip.id }
-        );
-        if (projectRef.current.settings?.aspectRatio !== '9:16') {
-          updateProjectSettings({ aspectRatio: '9:16' });
-        }
-        setActivePanel('crop');
-      } finally {
-        setIsDetectingFacecam(false);
-      }
+      const createdAsset = await extractFacecamAsset(asset.assetId, {
+        box,
+        projectId: projectRef.current.id,
+        name: `Cropped - ${clip?.title || asset.name}`,
+        startTime: clip ? Number(clip.sourceStart ?? 0) : null,
+        endTime: clip ? Number(clip.sourceEnd ?? asset.duration) : null,
+        includeAudio: asset.hasAudio !== false,
+      });
+
+      commitProject((prev) => registerAsset(prev, createdAsset));
+      return createdAsset;
     },
-    [isDetectingFacecam, handleApplyCrop, updateProjectSettings]
+    [commitProject]
+  );
+
+  // Live-update existing V2 Facecam mode/size/corner without creating duplicate clips
+  const handleUpdateFacecamLayout = useCallback(
+    ({ facecamClipId, sourceClipId = null, facecamConfig }) => {
+      if (!facecamClipId || !facecamConfig) return;
+      const { facecamRect, gameplayRect } =
+        buildFacecamLayoutRects(facecamConfig);
+
+      setHistory((prev) => {
+        const present = prev.present;
+        const targetFc = (present.clips || []).find(
+          (c) => c.id === facecamClipId
+        );
+        const parentId = sourceClipId || targetFc?.sourceClipId || null;
+
+        const nextClips = (present.clips || []).map((c) => {
+          if (c.id === facecamClipId) {
+            return {
+              ...c,
+              role: 'facecam',
+              facecamConfig,
+              layerRect: facecamRect,
+            };
+          }
+          if (parentId && c.id === parentId) {
+            if (gameplayRect) {
+              return { ...c, layerRect: gameplayRect };
+            }
+            const { layerRect: _cleared, ...rest } = c;
+            return rest;
+          }
+          return c;
+        });
+
+        return {
+          ...prev,
+          present: {
+            ...present,
+            clips: nextClips,
+          },
+        };
+      });
+    },
+    []
+  );
+
+  // Generate standalone Facecam MP4 asset & place/update on V2 (never spawns duplicate V3)
+  const handleGenerateFacecam = useCallback(
+    async ({
+      asset,
+      sourceClip = null,
+      existingFacecamClip = null,
+      box,
+      facecamConfig = DEFAULT_FACECAM_CONFIG,
+      placeOnTimeline = true,
+    }) => {
+      if (!asset || !box) return null;
+
+      const createdAsset = await extractFacecamAsset(asset.assetId, {
+        box,
+        projectId: projectRef.current.id,
+        name: `Facecam - ${sourceClip?.title || asset.name}`,
+        startTime: sourceClip ? Number(sourceClip.sourceStart ?? 0) : null,
+        endTime: sourceClip ? Number(sourceClip.sourceEnd ?? asset.duration) : null,
+        includeAudio: false,
+      });
+
+      const { facecamRect, gameplayRect } =
+        buildFacecamLayoutRects(facecamConfig);
+      let finalFacecamClipId = existingFacecamClip?.id || null;
+
+      commitProject((prev) => {
+        let next = registerAsset(prev, createdAsset);
+        let nextClips = [...(next.clips || [])];
+
+        if (sourceClip) {
+          nextClips = nextClips.map((c) => {
+            if (c.id !== sourceClip.id) return c;
+            const updated = { ...c, facecamBox: box };
+            if (placeOnTimeline) {
+              if (gameplayRect) {
+                updated.layerRect = gameplayRect;
+              } else {
+                delete updated.layerRect;
+              }
+            }
+            return updated;
+          });
+        }
+
+        if (placeOnTimeline) {
+          if (
+            existingFacecamClip &&
+            nextClips.some((c) => c.id === existingFacecamClip.id)
+          ) {
+            // Update existing V2 facecam clip in place
+            nextClips = nextClips.map((c) =>
+              c.id === existingFacecamClip.id
+                ? {
+                    ...c,
+                    role: 'facecam',
+                    sourceClipId: sourceClip?.id || c.sourceClipId || null,
+                    assetId: createdAsset.assetId,
+                    title: createdAsset.name,
+                    sourceStart: 0,
+                    sourceEnd: Number(createdAsset.duration) || 1,
+                    timelineStart: sourceClip
+                      ? Number(sourceClip.timelineStart ?? 0)
+                      : c.timelineStart,
+                    facecamBox: box,
+                    facecamConfig,
+                    layerRect: facecamRect,
+                  }
+                : c
+            );
+          } else {
+            // Create single V2 facecam clip
+            const baseTrack = sourceClip
+              ? Number(sourceClip.trackIndex) || 0
+              : 0;
+            finalFacecamClipId = `clip_fc_${Date.now().toString(36)}`;
+            nextClips.push({
+              id: finalFacecamClipId,
+              role: 'facecam',
+              sourceClipId: sourceClip?.id || null,
+              assetId: createdAsset.assetId,
+              title: createdAsset.name,
+              sourceStart: 0,
+              sourceEnd: Number(createdAsset.duration) || 1,
+              timelineStart: sourceClip
+                ? Number(sourceClip.timelineStart ?? 0)
+                : r3(timelineTime),
+              trackIndex: baseTrack + 1,
+              volume: 0,
+              muted: true,
+              facecamBox: box,
+              facecamConfig,
+              layerRect: facecamRect,
+            });
+          }
+
+          const shouldSwitchVertical =
+            !existingFacecamClip &&
+            facecamConfig.mode === 'split' &&
+            (next.settings?.aspectRatio || '16:9') === '16:9';
+
+          next = {
+            ...next,
+            clips: nextClips,
+            settings: shouldSwitchVertical
+              ? { ...(next.settings || {}), aspectRatio: '9:16' }
+              : next.settings,
+          };
+        } else {
+          next = { ...next, clips: nextClips };
+        }
+
+        return next;
+      });
+
+      if (finalFacecamClipId) {
+        selectOnlyClip(finalFacecamClipId);
+      }
+
+      return createdAsset;
+    },
+    [commitProject, timelineTime, selectOnlyClip]
   );
 
   const appendHighlightClips = useCallback(
@@ -894,15 +1072,6 @@ export default function EditorPage() {
       let capCounter = 1;
       let firstAddedClip = null;
 
-      const detectedCropObj = detection?.facecam
-        ? {
-            mode: 'split',
-            splitRatio: detection.splitRatio ?? 0.36,
-            facecam: detection.facecam,
-            gameplay: detection.gameplay,
-          }
-        : null;
-
       for (const hl of highlightList) {
         next = addClipFromAsset(next, asset);
         const rawAdded = next.clips[next.clips.length - 1];
@@ -914,11 +1083,13 @@ export default function EditorPage() {
         });
         next = updateClipTitle(next, rawAdded.id, hl.title || asset.name);
 
-        if (detectedCropObj) {
+        if (detection?.facecam) {
           next = {
             ...next,
             clips: next.clips.map((c) =>
-              c.id === rawAdded.id ? { ...c, crop: detectedCropObj } : c
+              c.id === rawAdded.id
+                ? { ...c, facecamBox: detection.facecam }
+                : c
             ),
           };
         }
@@ -986,24 +1157,15 @@ export default function EditorPage() {
       };
 
       if (appendedCaptions.length > 0) {
+        const chunkedNew = chunkCaptionsByMaxWords(appendedCaptions, 4);
         const existingCaptions = Array.isArray(next.captions)
           ? next.captions
           : [];
         next = {
           ...next,
-          captions: [...existingCaptions, ...appendedCaptions].sort(
+          captions: [...existingCaptions, ...chunkedNew].sort(
             (a, b) => a.start - b.start
           ),
-        };
-      }
-
-      if (detectedCropObj) {
-        next = {
-          ...next,
-          settings: {
-            ...(next.settings || {}),
-            aspectRatio: '9:16',
-          },
         };
       }
 
@@ -1014,8 +1176,19 @@ export default function EditorPage() {
         setIsPlaying(false);
         setTimelineTime(Number(firstAddedClip.timelineStart) || 0);
       }
+
+      // If Auto Facecam was checked in AI Clips, extract a real standalone V2 facecam asset
+      if (autoFacecam && detection?.facecam && firstAddedClip) {
+        handleGenerateFacecam({
+          asset,
+          sourceClip: firstAddedClip,
+          box: detection.facecam,
+          facecamConfig: DEFAULT_FACECAM_CONFIG,
+          placeOnTimeline: true,
+        }).catch(() => {});
+      }
     },
-    [selectOnlyClip]
+    [selectOnlyClip, handleGenerateFacecam]
   );
 
   const handleReviewHighlight = useCallback(async (asset, highlight) => {
@@ -1264,13 +1437,38 @@ export default function EditorPage() {
   const handleDeleteClip = useCallback(
     (clipId) => {
       setIsPlaying(false);
-      commitProject((prev) => ({
-        ...prev,
-        clips: (prev.clips || []).filter((c) => c.id !== clipId),
-        audioClips: (prev.audioClips || []).filter(
-          (a) => a.linkedClipId !== clipId
-        ),
-      }));
+      commitProject((prev) => {
+        const removed = (prev.clips || []).find((c) => c.id === clipId);
+        let remainingClips = (prev.clips || []).filter((c) => c.id !== clipId);
+
+        // If a Facecam clip is removed, restore its parent V1 clip back to full frame
+        if (removed?.role === 'facecam') {
+          const parentId = removed.sourceClipId;
+          const stillHasOtherFacecam = remainingClips.some(
+            (c) =>
+              c.role === 'facecam' &&
+              (!parentId || c.sourceClipId === parentId)
+          );
+          if (!stillHasOtherFacecam) {
+            remainingClips = remainingClips.map((c) => {
+              const isParent = parentId
+                ? c.id === parentId
+                : Boolean(c.layerRect) && c.role !== 'facecam';
+              if (!isParent || !c.layerRect) return c;
+              const { layerRect: _cleared, ...rest } = c;
+              return rest;
+            });
+          }
+        }
+
+        return {
+          ...prev,
+          clips: remainingClips,
+          audioClips: (prev.audioClips || []).filter(
+            (a) => a.linkedClipId !== clipId
+          ),
+        };
+      });
       setSelectedClipId((curr) => (curr === clipId ? null : curr));
     },
     [commitProject]
@@ -1474,7 +1672,15 @@ export default function EditorPage() {
         return;
       }
 
-      if (isExportOpen || isShortcutsOpen || reviewTarget) return;
+      if (
+        isExportOpen ||
+        isCropModalOpen ||
+        isFacecamModalOpen ||
+        isShortcutsOpen ||
+        reviewTarget
+      ) {
+        return;
+      }
 
       const total =
         getMaxTimelineDuration(activeProject.clips, activeProject.audioClips) ||
@@ -1551,6 +1757,8 @@ export default function EditorPage() {
     selectedOverlayId,
     selectedCaptionId,
     isExportOpen,
+    isCropModalOpen,
+    isFacecamModalOpen,
     isShortcutsOpen,
     reviewTarget,
     handleSave,
@@ -1562,10 +1770,25 @@ export default function EditorPage() {
   ]);
 
   const handleRailClick = (panelId) => {
+    if (panelId === 'crop') {
+      setIsPlaying(false);
+      setIsFacecamModalOpen(false);
+      setIsCropModalOpen(true);
+      return;
+    }
+    if (panelId === 'facecam') {
+      setIsPlaying(false);
+      setIsCropModalOpen(false);
+      setIsFacecamModalOpen(true);
+      return;
+    }
     setActivePanel((current) => (current === panelId ? null : panelId));
   };
 
-  const activeRailItem = RAIL_ITEMS.find((item) => item.id === activePanel);
+  const activeRailItem = RAIL_ITEMS.find(
+    (item) =>
+      item.id === activePanel && item.id !== 'crop' && item.id !== 'facecam'
+  );
 
   if (isLoadingProject) {
     return (
@@ -1619,7 +1842,7 @@ export default function EditorPage() {
             className="h-7 px-2 rounded-lg bg-transparent hover:bg-interactive focus:bg-interactive border border-transparent focus:border-border-strong font-display text-[13px] font-semibold text-text-primary w-52 truncate focus:outline-none"
           />
           <span
-            className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${
+            className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
               saveError
                 ? 'text-status-error border-status-error/40 bg-red-500/10'
                 : isDirty
@@ -1663,7 +1886,7 @@ export default function EditorPage() {
                 key={ratio}
                 type="button"
                 onClick={() => updateProjectSettings({ aspectRatio: ratio })}
-                className={`px-2 py-0.5 rounded-md text-[10px] font-mono transition-colors cursor-pointer ${
+                className={`px-2 py-0.5 rounded-md text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${
                   aspectRatio === ratio
                     ? 'bg-white text-[#09090b] font-semibold'
                     : 'text-text-secondary hover:text-text-primary'
@@ -1728,13 +1951,18 @@ export default function EditorPage() {
           className="w-12 shrink-0 rounded-xl bg-base border border-border-subtle flex flex-col items-center py-2 gap-1.5"
         >
           {RAIL_ITEMS.map(({ id, label, icon: Icon }) => {
-            const isActive = activePanel === id;
+            const isActive =
+              id === 'crop'
+                ? isCropModalOpen
+                : id === 'facecam'
+                  ? isFacecamModalOpen
+                  : activePanel === id;
             return (
               <button
                 key={id}
                 type="button"
                 onClick={() => handleRailClick(id)}
-                title={`${label}${isActive ? ' (click to collapse)' : ''}`}
+                title={`${label}${id === 'crop' || id === 'facecam' ? ' (open tool)' : isActive ? ' (click to collapse)' : ''}`}
                 className={`relative w-9 h-9 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
                   isActive
                     ? 'bg-white text-[#09090b]'
@@ -1790,16 +2018,6 @@ export default function EditorPage() {
                 onDeleteCaption={handleDeleteCaption}
                 onPatchCaptionStyle={handlePatchCaptionStyle}
                 onResetCaptionStyleOverride={handleResetCaptionStyleOverride}
-              />
-            ) : activeRailItem.id === 'crop' ? (
-              <CropPanel
-                project={activeProject}
-                selectedClip={selectedVideoClip}
-                fallbackAsset={activeAsset}
-                onApplyCrop={handleApplyCrop}
-                onSetAspectRatio={(r) =>
-                  updateProjectSettings({ aspectRatio: r })
-                }
               />
             ) : activeRailItem.id === 'text' ? (
               <TextOverlayPanel
@@ -1868,7 +2086,6 @@ export default function EditorPage() {
         activeTool={activeTool}
         snapEnabled={snapEnabled}
         zoom={zoom}
-        isDetectingFacecam={isDetectingFacecam}
         onSelectTool={setActiveTool}
         onToggleSnap={() => setSnapEnabled((s) => !s)}
         onZoomChange={setZoom}
@@ -1894,8 +2111,16 @@ export default function EditorPage() {
         onUpdateCaption={handleUpdateCaption}
         onUpdateOverlay={handleUpdateTextOverlay}
         onApplyCrop={handleApplyCrop}
-        onAutoDetectFacecam={handleAutoDetectClipFacecam}
-        onOpenCropPanel={() => setActivePanel('crop')}
+        onOpenCropModal={() => {
+          setIsPlaying(false);
+          setIsFacecamModalOpen(false);
+          setIsCropModalOpen(true);
+        }}
+        onOpenFacecamModal={() => {
+          setIsPlaying(false);
+          setIsCropModalOpen(false);
+          setIsFacecamModalOpen(true);
+        }}
         onSelectLinkedAudio={(clipId) => {
           const ac = (activeProject.audioClips || []).find(
             (a) => a.linkedClipId === clipId
@@ -1917,6 +2142,27 @@ export default function EditorPage() {
         isOpen={isExportOpen}
         onClose={() => setIsExportOpen(false)}
         onEnsureSaved={isDirty ? handleSave : undefined}
+      />
+
+      <CropModal
+        isOpen={isCropModalOpen}
+        project={activeProject}
+        selectedClip={selectedVideoClip}
+        fallbackAsset={activeAsset}
+        onClose={() => setIsCropModalOpen(false)}
+        onApplyCrop={handleApplyCrop}
+        onCreateCroppedAsset={handleCreateCroppedAsset}
+      />
+
+      <FacecamModal
+        isOpen={isFacecamModalOpen}
+        project={activeProject}
+        selectedClip={selectedVideoClip}
+        fallbackAsset={activeAsset}
+        onClose={() => setIsFacecamModalOpen(false)}
+        onGenerateFacecam={handleGenerateFacecam}
+        onUpdateFacecamLayout={handleUpdateFacecamLayout}
+        onRemoveFacecam={handleDeleteClip}
       />
 
       <ShortcutsModal

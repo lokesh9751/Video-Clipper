@@ -10,6 +10,7 @@ import {
 import { getClipDuration } from '@clipper/editor-core';
 import { Button } from '@/components/common/Button';
 import { formatDuration } from '@/utils/formatters';
+import { generateOverlayBundle } from '@/utils/captionCanvasRenderer';
 
 const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000/api/v1';
@@ -104,7 +105,7 @@ export function ExportModal({ project, isOpen, onClose, onEnsureSaved }) {
     setIsExporting(true);
     setError(null);
     setDownloadUrl(null);
-    setProgress(5);
+    setProgress(3);
     setStatusLabel('Saving latest timeline edits...');
 
     try {
@@ -116,8 +117,48 @@ export function ExportModal({ project, isOpen, onClose, onEnsureSaved }) {
         }
       }
 
-      setProgress(12);
-      setStatusLabel('Starting export...');
+      // 1. Render exact pixel-for-pixel WYSIWYG captions & text overlays using loaded browser fonts
+      let overlayId = null;
+      const hasVisualText =
+        (projectToExport.captions || []).length > 0 ||
+        (projectToExport.textOverlays || []).length > 0;
+
+      if (hasVisualText && totalDuration > 0) {
+        setStatusLabel('Preparing exact caption graphics...');
+        const bundle = await generateOverlayBundle({
+          project: projectToExport,
+          width: dims.width,
+          height: dims.height,
+          aspectRatio,
+          fps,
+          totalDuration,
+          onProgress: (ratio) => {
+            setProgress(Math.round(5 + ratio * 15));
+          },
+        });
+
+        if (bundle) {
+          setStatusLabel('Uploading caption layers...');
+          const form = new FormData();
+          form.append('manifest', JSON.stringify(bundle.manifest));
+          form.append('bundle', bundle.bundleBlob, 'overlays.bin');
+
+          const upRes = await fetch(`${API_BASE_URL}/exports/overlay-bundle`, {
+            method: 'POST',
+            body: form,
+          });
+          const upPayload = await upRes.json().catch(() => null);
+          if (!upRes.ok || !upPayload?.overlayId) {
+            throw new Error(
+              upPayload?.error || 'Could not upload rendered caption layers.'
+            );
+          }
+          overlayId = upPayload.overlayId;
+        }
+      }
+
+      setProgress(24);
+      setStatusLabel('Starting video render...');
 
       const startRes = await fetch(`${API_BASE_URL}/exports`, {
         method: 'POST',
@@ -131,6 +172,7 @@ export function ExportModal({ project, isOpen, onClose, onEnsureSaved }) {
             aspectRatio,
             fps,
             quality,
+            overlayId,
             captionStyle:
               projectToExport.settings?.captionTheme?.templateId ||
               projectToExport.settings?.captionStyle ||
@@ -160,7 +202,7 @@ export function ExportModal({ project, isOpen, onClose, onEnsureSaved }) {
         current?.status === 'processing' ||
         current?.status === 'rendering'
       ) {
-        await new Promise((r) => setTimeout(r, 800));
+        await new Promise((r) => setTimeout(r, 700));
         const pollRes = await fetch(
           `${API_BASE_URL}/exports/${encodeURIComponent(exportId)}`
         );
@@ -171,15 +213,16 @@ export function ExportModal({ project, isOpen, onClose, onEnsureSaved }) {
           );
         }
         current = pollPayload?.export || pollPayload?.job || pollPayload;
-        const pct = Math.max(
-          15,
-          Math.min(99, Number(current?.progress ?? 15))
+        const workerPct = Number(current?.progress ?? 0);
+        const mappedPct = Math.max(
+          25,
+          Math.min(99, Math.round(25 + workerPct * 0.74))
         );
-        setProgress(pct);
+        setProgress(mappedPct);
         setStatusLabel(
           current?.status === 'queued'
             ? 'Waiting for render worker...'
-            : `Rendering video (${Math.round(pct)}%)...`
+            : `Rendering video (${mappedPct}%)...`
         );
       }
 

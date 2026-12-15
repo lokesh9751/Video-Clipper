@@ -30,9 +30,9 @@ function BreakdownBar({ label, value }) {
   const clamped = Math.max(0, Math.min(100, Number(value) || 0));
   return (
     <div className="flex flex-col gap-0.5">
-      <div className="flex items-center justify-between text-[9px] font-mono">
-        <span className="text-text-muted uppercase">{label}</span>
-        <span className="tabular-timecode text-text-secondary">{clamped}</span>
+      <div className="flex items-center justify-between text-[10px]">
+        <span className="text-text-muted font-medium">{label}</span>
+        <span className="tabular-nums text-text-secondary">{clamped}</span>
       </div>
       <div className="h-1 w-full bg-interactive rounded-full overflow-hidden">
         <div
@@ -174,8 +174,8 @@ export function AiClipsPanel({
       {/* Controls */}
       <div className="p-3 border-b border-border-subtle flex flex-col gap-2.5 shrink-0">
         <label className="flex flex-col gap-1">
-          <span className="text-[10px] font-mono uppercase text-text-muted">
-            Source Video
+          <span className="font-display text-[11px] font-semibold text-text-secondary">
+            Source video
           </span>
           <select
             value={selectedAssetId}
@@ -197,7 +197,7 @@ export function AiClipsPanel({
 
         <div className="grid grid-cols-2 gap-2">
           <label className="flex flex-col gap-1">
-            <span className="text-[10px] font-mono uppercase text-text-muted">
+            <span className="font-display text-[11px] font-semibold text-text-secondary">
               Length
             </span>
             <select
@@ -215,7 +215,7 @@ export function AiClipsPanel({
           </label>
 
           <label className="flex flex-col gap-1">
-            <span className="text-[10px] font-mono uppercase text-text-muted">
+            <span className="font-display text-[11px] font-semibold text-text-secondary">
               Clips
             </span>
             <select
@@ -308,9 +308,7 @@ export function AiClipsPanel({
         )}
 
         {!isAnalyzing && statusMessage && !error && (
-          <div className="text-[10px] font-mono text-text-muted">
-            {statusMessage}
-          </div>
+          <div className="text-[11px] text-text-muted">{statusMessage}</div>
         )}
 
         {error && (
@@ -354,7 +352,7 @@ export function AiClipsPanel({
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0 flex flex-col gap-0.5">
                     <div className="flex items-center gap-1.5">
-                      <span className="text-[10px] font-mono text-text-muted">
+                      <span className="text-[11px] font-medium text-text-muted tabular-nums">
                         #{idx + 1}
                       </span>
                       <span
@@ -364,7 +362,7 @@ export function AiClipsPanel({
                         {hl.title}
                       </span>
                     </div>
-                    <div className="flex items-center gap-1.5 text-[10px] font-mono text-text-secondary tabular-timecode">
+                    <div className="flex items-center gap-1.5 text-[11px] text-text-secondary tabular-nums">
                       <Clock size={10} className="text-text-muted shrink-0" />
                       <span>
                         {formatDuration(hl.start)} &rarr; {formatDuration(hl.end)}
@@ -374,7 +372,7 @@ export function AiClipsPanel({
                     </div>
                   </div>
 
-                  <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.08] border border-white/10 text-[11px] font-mono font-semibold text-white tabular-timecode">
+                  <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.08] border border-white/10 text-[11px] font-semibold text-white tabular-nums">
                     <Flame size={10} className="text-amber-400" />
                     {hl.score}
                   </span>

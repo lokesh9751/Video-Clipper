@@ -40,6 +40,7 @@ export function buildCustomExportPlan({
   exportSettings = {},
   outputPath,
   resolveAssetPath,
+  overlayConcatPath = null,
 }) {
   const aspectRatio =
     exportSettings.aspectRatio || project.settings?.aspectRatio || '16:9';
@@ -128,9 +129,15 @@ export function buildCustomExportPlan({
     throw new Error('No source media files found on disk for this project.');
   }
 
+  let overlayInputIdx = -1;
+  if (overlayConcatPath) {
+    overlayInputIdx = inputIndexByAssetId.size;
+    inputArgs.push('-f', 'concat', '-safe', '0', '-i', overlayConcatPath);
+  }
+
   const filterParts = [];
 
-  // 1. Video Composition (stacked tracks V1 -> V2 -> V3 + Rounded PiP / Streamer Split / Manual Crop)
+  // 1. Video Composition (stacked V1 -> V2 -> V3 + layerRect Facecam Modes + Per-Clip Manual Crop)
   filterParts.push(
     `color=c=black:s=${width}x${height}:r=${fps}:d=${totalDuration.toFixed(3)}[base0]`
   );
@@ -155,12 +162,111 @@ export function buildCustomExportPlan({
     const tStart = Math.max(0, Number(clip.timelineStart) || 0);
     const tEnd = tStart + clipDur;
 
-    // Keep local clip PTS at 0..clipDur while building crop/PiP, then shift to tStart at overlay time
     const trimLocal = `[${inIdx}:v]trim=start=${srcStart.toFixed(3)}:end=${srcEnd.toFixed(3)},setpts=PTS-STARTPTS,fps=${fps}`;
-    const crop = clip.crop || globalCrop;
-    const mode = crop?.mode || 'fill';
     const clipLocalLabel = `vclip_local_${idx}`;
     const clipTimedLabel = `vclip_${idx}`;
+
+    const effectiveCrop =
+      clip.crop || (clip.role !== 'facecam' ? globalCrop : null);
+
+    // Stacked layer positioning (Top Split, PiP Floating, Side by Side, Full Facecam)
+    if (clip.layerRect) {
+      const lr = clip.layerRect;
+      const lw = makeEven(Math.round(width * clamp(lr.w ?? 1, 0.1, 1)));
+      const lh = makeEven(Math.round(height * clamp(lr.h ?? 1, 0.1, 1)));
+      // Normalized top-left coordinates matching CSS left/top 1:1
+      const lx = Math.min(
+        Math.max(0, width - lw),
+        Math.round(clamp(Number(lr.x ?? 0), 0, 0.98) * width)
+      );
+      const ly = Math.min(
+        Math.max(0, height - lh),
+        Math.round(clamp(Number(lr.y ?? 0), 0, 0.98) * height)
+      );
+
+      // Apply manual crop inside this layer if the user cropped V1 or V2 independently
+      const mb =
+        effectiveCrop?.mode === 'manual' && effectiveCrop?.manualBox
+          ? effectiveCrop.manualBox
+          : null;
+      const preCrop = mb
+        ? `,crop=iw*${clamp(mb.w, 0.1, 1).toFixed(4)}:ih*${clamp(mb.h, 0.1, 1).toFixed(4)}:iw*${clamp(mb.x, 0, 0.9).toFixed(4)}:ih*${clamp(mb.y, 0, 0.9).toFixed(4)}`
+        : '';
+
+      if (lr.rounded) {
+        const pipR = Math.max(10, Math.round(lw * 0.065));
+        const bPad = Math.max(2, Math.round(width * 0.0028));
+        const bw = makeEven(lw + bPad * 2);
+        const bh = makeEven(lh + bPad * 2);
+        const br = pipR + bPad;
+        const bx = Math.max(0, lx - bPad);
+        const by = Math.max(0, ly - bPad);
+
+        filterParts.push(
+          `${trimLocal}${preCrop},scale=${lw}:${lh}:force_original_aspect_ratio=increase,crop=${lw}:${lh},setsar=1,format=yuva420p[lr_raw_${idx}]`
+        );
+        filterParts.push(
+          `color=c=black:s=${lw}x${lh}:r=${fps}:d=0.05,format=gray,geq=lum='${buildRoundedMaskGeq(pipR, 255)}',loop=-1:size=1:start=0,trim=duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS[lr_mask_${idx}]`
+        );
+        filterParts.push(
+          `[lr_raw_${idx}][lr_mask_${idx}]alphamerge,setpts=PTS-STARTPTS+${tStart.toFixed(3)}/TB[${clipTimedLabel}]`
+        );
+
+        // Subtle rounded white/28% border behind floating PiP
+        filterParts.push(
+          `color=c=white:s=${bw}x${bh}:r=${fps}:d=0.05,format=yuva420p,loop=-1:size=1:start=0,trim=duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS[lr_bc_${idx}]`
+        );
+        filterParts.push(
+          `color=c=black:s=${bw}x${bh}:r=${fps}:d=0.05,format=gray,geq=lum='${buildRoundedMaskGeq(br, 72)}',loop=-1:size=1:start=0,trim=duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS[lr_bm_${idx}]`
+        );
+        filterParts.push(
+          `[lr_bc_${idx}][lr_bm_${idx}]alphamerge,setpts=PTS-STARTPTS+${tStart.toFixed(3)}/TB[lr_b_${idx}]`
+        );
+
+        overlayStep += 1;
+        const borderBase = `base${overlayStep}`;
+        filterParts.push(
+          `[${currentBase}][lr_b_${idx}]overlay=${bx}:${by}:enable='between(t,${tStart.toFixed(3)},${tEnd.toFixed(3)})':eof_action=pass[${borderBase}]`
+        );
+        currentBase = borderBase;
+
+        overlayStep += 1;
+        const nextBase = `base${overlayStep}`;
+        filterParts.push(
+          `[${currentBase}][${clipTimedLabel}]overlay=${lx}:${ly}:enable='between(t,${tStart.toFixed(3)},${tEnd.toFixed(3)})':eof_action=pass[${nextBase}]`
+        );
+        currentBase = nextBase;
+      } else {
+        const isTopSplit =
+          lr.dividerEdge === 'bottom' ||
+          (Number(lr.y ?? 0) <= 0.01 &&
+            Number(lr.h ?? 1) < 0.99 &&
+            Number(lr.w ?? 1) >= 0.98);
+
+        let divider = '';
+        if (isTopSplit) {
+          divider = `,drawbox=x=0:y=${Math.max(0, lh - 2)}:w=${lw}:h=2:color=white@0.22:t=fill`;
+        } else if (lr.dividerEdge === 'right') {
+          divider = `,drawbox=x=${Math.max(0, lw - 2)}:y=0:w=2:h=${lh}:color=white@0.22:t=fill`;
+        } else if (lr.dividerEdge === 'left') {
+          divider = `,drawbox=x=0:y=0:w=2:h=${lh}:color=white@0.22:t=fill`;
+        }
+
+        filterParts.push(
+          `${trimLocal}${preCrop},scale=${lw}:${lh}:force_original_aspect_ratio=increase,crop=${lw}:${lh},setsar=1${divider},setpts=PTS-STARTPTS+${tStart.toFixed(3)}/TB[${clipTimedLabel}]`
+        );
+        overlayStep += 1;
+        const nextBase = `base${overlayStep}`;
+        filterParts.push(
+          `[${currentBase}][${clipTimedLabel}]overlay=${lx}:${ly}:enable='between(t,${tStart.toFixed(3)},${tEnd.toFixed(3)})':eof_action=pass[${nextBase}]`
+        );
+        currentBase = nextBase;
+      }
+      return;
+    }
+
+    const crop = effectiveCrop;
+    const mode = crop?.mode || 'fill';
 
     if (mode === 'split') {
       const splitRatio = clamp(Number(crop.splitRatio ?? 0.36), 0.2, 0.65);
@@ -192,7 +298,6 @@ export function buildCustomExportPlan({
         clamp(Number(crop.pipY ?? 0.04), 0, 0.96) * (height - pipH)
       );
 
-      // Rounded corner radius + subtle white/28% border matching Preview's rounded-lg border-white/25
       const pipR = Math.max(10, Math.round(pipW * 0.065));
       const bPad = Math.max(2, Math.round(width * 0.0028));
       const bw = makeEven(pipW + bPad * 2);
@@ -209,7 +314,6 @@ export function buildCustomExportPlan({
         `[vpp_f_${idx}]crop=iw*${clamp(fc.w, 0.08, 1).toFixed(4)}:ih*${clamp(fc.h, 0.08, 1).toFixed(4)}:iw*${clamp(fc.x, 0, 0.92).toFixed(4)}:ih*${clamp(fc.y, 0, 0.92).toFixed(4)},scale=${pipW}:${pipH}:force_original_aspect_ratio=increase,crop=${pipW}:${pipH},setsar=1,format=yuva420p[vpf_raw_${idx}]`
       );
 
-      // Single-frame rounded alpha mask (computed once, looped cleanly for zero render overhead)
       filterParts.push(
         `color=c=black:s=${pipW}x${pipH}:r=${fps}:d=0.05,format=gray,geq=lum='${buildRoundedMaskGeq(pipR, 255)}',loop=-1:size=1:start=0,trim=duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS[pipmask_${idx}]`
       );
@@ -217,7 +321,6 @@ export function buildCustomExportPlan({
         `[vpf_raw_${idx}][pipmask_${idx}]alphamerge[vpf_round_${idx}]`
       );
 
-      // Subtle rounded border card behind PiP
       filterParts.push(
         `color=c=white:s=${bw}x${bh}:r=${fps}:d=0.05,format=yuva420p,loop=-1:size=1:start=0,trim=duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS[pipb_c_${idx}]`
       );
@@ -256,7 +359,15 @@ export function buildCustomExportPlan({
     currentBase = nextBase;
   });
 
-  filterParts.push(`[${currentBase}]format=yuv420p[vout]`);
+  // Composite exact browser-rendered WYSIWYG RGBA caption/text overlay if provided
+  if (overlayInputIdx >= 0) {
+    filterParts.push(`[${overlayInputIdx}:v]fps=${fps},format=rgba[vovl]`);
+    filterParts.push(
+      `[${currentBase}][vovl]overlay=0:0:eof_action=pass,format=yuv420p[vout]`
+    );
+  } else {
+    filterParts.push(`[${currentBase}]format=yuv420p[vout]`);
+  }
 
   // 2. Audio Mixing (Independent + External Audio, Speed with/without Pitch, Fade In/Out, Volume)
   filterParts.push(

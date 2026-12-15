@@ -3,16 +3,11 @@ import {
   Captions,
   Crop,
   Film,
-  Loader2,
   Magnet,
-  Maximize2,
   MousePointer2,
-  PictureInPicture2,
   RotateCcw,
-  Rows2,
   ScanFace,
   Scissors,
-  SlidersHorizontal,
   Trash2,
   Type,
   Volume2,
@@ -22,7 +17,7 @@ import {
 } from 'lucide-react';
 import { getClipDuration } from '@clipper/editor-core';
 import { Button } from '@/components/common/Button';
-import { DEFAULT_CROP } from '@/components/crop/CropPanel';
+import { DEFAULT_CROP } from '@/components/crop/CropModal';
 import { formatDuration } from '@/utils/formatters';
 
 const BASE_PX_PER_SEC = 56;
@@ -32,12 +27,12 @@ const V_ROW_H = 44;
 const A_ROW_H = 38;
 const T_ROW_H = 36;
 
-const QUICK_CROP_MODES = [
-  { id: 'fill', label: 'Standard', icon: Maximize2 },
-  { id: 'split', label: 'Split', icon: Rows2 },
-  { id: 'pip', label: 'PiP', icon: PictureInPicture2 },
-  { id: 'manual', label: 'Manual Crop', icon: Crop },
-];
+const FACECAM_MODE_LABELS = {
+  split: 'Top Split',
+  pip: 'PiP',
+  side: 'Side',
+  fullscreen: 'Full',
+};
 
 function getAudioDuration(ac) {
   const srcDur = Math.max(
@@ -58,7 +53,6 @@ export function Timeline({
   activeTool,
   snapEnabled,
   zoom,
-  isDetectingFacecam = false,
   onSelectTool,
   onToggleSnap,
   onZoomChange,
@@ -72,8 +66,8 @@ export function Timeline({
   onUpdateCaption,
   onUpdateOverlay,
   onApplyCrop,
-  onAutoDetectFacecam,
-  onOpenCropPanel,
+  onOpenCropModal,
+  onOpenFacecamModal,
   onSelectLinkedAudio,
   onSplitAtTime,
   onSplitVideoClip,
@@ -443,13 +437,26 @@ export function Timeline({
 
   const selectedVideoClip =
     clips.find((c) => c.id === selectedClipId) || null;
-  const selectedVideoCrop = selectedVideoClip
-    ? {
-        ...DEFAULT_CROP,
-        ...(project.settings?.cropLayout || {}),
-        ...(selectedVideoClip.crop || {}),
-      }
+  const isSelectedFacecam = selectedVideoClip?.role === 'facecam';
+
+  const hasManualCrop = Boolean(
+    selectedVideoClip &&
+      (selectedVideoClip.crop?.mode === 'manual' ||
+        (!isSelectedFacecam &&
+          !selectedVideoClip.crop &&
+          project.settings?.cropLayout?.mode === 'manual'))
+  );
+
+  const linkedFacecamClip = selectedVideoClip
+    ? isSelectedFacecam
+      ? selectedVideoClip
+      : clips.find(
+          (c) => c.role === 'facecam' && c.sourceClipId === selectedVideoClip.id
+        ) || null
     : null;
+
+  const activeFacecamMode = linkedFacecamClip?.facecamConfig?.mode || null;
+
   const hasLinkedAudio = Boolean(
     selectedVideoClip &&
       audioClips.some((a) => a.linkedClipId === selectedVideoClip.id)
@@ -522,10 +529,10 @@ export function Timeline({
         </div>
 
         <div className="flex items-center gap-3">
-          <span className="hidden lg:inline text-[10px] font-mono text-text-muted">
+          <span className="hidden lg:inline text-[11px] font-medium text-text-muted">
             {activeTool === 'split'
               ? 'Click any V, A, or T clip to split'
-              : 'Click any video clip to crop, or any audio clip to edit speed, pitch & fades'}
+              : 'Click any clip for Crop, Facecam, or Audio controls'}
           </span>
 
           <div className="flex items-center gap-1.5">
@@ -555,100 +562,94 @@ export function Timeline({
             >
               <ZoomIn size={13} />
             </Button>
-            <span className="tabular-timecode text-[10px] text-text-muted w-9 text-right">
+            <span className="tabular-nums text-[11px] font-medium text-text-muted w-9 text-right">
               {zoom}%
             </span>
           </div>
         </div>
       </div>
 
-      {/* Inline Per-Clip Video Crop Bar */}
-      {selectedVideoClip && onApplyCrop && (
-        <div className="px-3 py-1.5 shrink-0 border-b border-border-subtle bg-[#101016] flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[11px]">
+      {/* Inline Video Clip Bar — Cleanly Separated "Crop" & "Facecam" Controls */}
+      {selectedVideoClip && (
+        <div className="px-3 py-1.5 shrink-0 border-b border-border-subtle bg-[#101016] flex items-center gap-2 text-[11px]">
           <div className="flex items-center gap-1.5 text-white font-medium min-w-0">
-            <Film size={12} className="text-amber-300 shrink-0" />
-            <span className="truncate max-w-[150px]">
+            {isSelectedFacecam ? (
+              <ScanFace size={12} className="text-amber-300 shrink-0" />
+            ) : (
+              <Film size={12} className="text-text-secondary shrink-0" />
+            )}
+            <span className="truncate max-w-[170px]">
               {selectedVideoClip.title || 'Video Clip'}
             </span>
           </div>
 
           <span className="h-3.5 w-px bg-border-default" />
 
-          <div className="flex items-center gap-1">
-            {QUICK_CROP_MODES.map(({ id, label, icon: Icon }) => {
-              const active = (selectedVideoCrop?.mode || 'fill') === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => {
-                    onApplyCrop(
-                      { ...selectedVideoCrop, mode: id },
-                      { applyToAll: false, clipId: selectedVideoClip.id }
-                    );
-                    if (id !== 'fill') onOpenCropPanel?.();
-                  }}
-                  className={`h-6 px-2 rounded-md border text-[10px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
-                    active
-                      ? 'bg-white text-[#09090b] border-white font-semibold'
-                      : 'bg-elevated text-text-secondary border-border-subtle hover:text-white hover:border-border-strong'
-                  }`}
-                >
-                  <Icon size={11} />
-                  {label}
-                </button>
-              );
-            })}
-          </div>
-
+          {/* 1. Pure Crop Tool */}
           <button
             type="button"
-            disabled={isDetectingFacecam}
-            onClick={() => onAutoDetectFacecam?.(selectedVideoClip)}
-            className="h-6 px-2 rounded-md bg-amber-400/15 border border-amber-400/40 text-amber-200 hover:bg-amber-400/25 text-[10px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            onClick={() => onOpenCropModal?.()}
+            className={`h-6.5 px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
+              hasManualCrop
+                ? 'bg-white text-[#09090b] border-white font-semibold'
+                : 'bg-elevated text-text-primary border-white/20 hover:border-white/50'
+            }`}
           >
-            {isDetectingFacecam ? (
-              <Loader2 size={11} className="animate-spin" />
-            ) : (
-              <ScanFace size={11} />
+            <Crop size={12} />
+            <span>Crop</span>
+            {hasManualCrop && (
+              <span className="px-1.5 py-0.2 rounded bg-black/15 text-[10px] font-semibold">
+                Active
+              </span>
             )}
-            {isDetectingFacecam ? 'Scanning...' : 'Auto Facecam'}
           </button>
 
+          {/* 2. Dedicated Facecam Tool */}
           <button
             type="button"
-            onClick={() => onOpenCropPanel?.()}
-            className="h-6 px-2 rounded-md bg-elevated border border-border-subtle text-text-secondary hover:text-white text-[10px] font-medium flex items-center gap-1 cursor-pointer"
+            onClick={() => onOpenFacecamModal?.()}
+            className={`h-6.5 px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
+              linkedFacecamClip
+                ? 'bg-amber-400/20 text-amber-200 border-amber-400/50 hover:bg-amber-400/30 font-semibold'
+                : 'bg-elevated text-text-primary border-white/20 hover:border-amber-400/50 hover:text-amber-200'
+            }`}
           >
-            <SlidersHorizontal size={10} />
-            Adjust Box
+            <ScanFace size={12} />
+            <span>Facecam</span>
+            {activeFacecamMode && (
+              <span className="px-1.5 py-0.2 rounded bg-black/35 text-[10px] font-semibold text-amber-200">
+                {FACECAM_MODE_LABELS[activeFacecamMode] || activeFacecamMode}
+              </span>
+            )}
           </button>
 
           {hasLinkedAudio && (
             <button
               type="button"
               onClick={() => onSelectLinkedAudio?.(selectedVideoClip.id)}
-              className="h-6 px-2 rounded-md bg-emerald-500/12 border border-emerald-500/35 text-emerald-200 hover:bg-emerald-500/20 text-[10px] font-medium flex items-center gap-1 cursor-pointer"
+              className="h-6.5 px-2.5 rounded-lg bg-emerald-500/12 border border-emerald-500/35 text-emerald-200 hover:bg-emerald-500/20 text-[11px] font-medium flex items-center gap-1.5 cursor-pointer"
             >
-              <Volume2 size={11} />
+              <Volume2 size={12} />
               Edit Audio
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={() =>
-              onApplyCrop(DEFAULT_CROP, {
-                applyToAll: false,
-                clipId: selectedVideoClip.id,
-              })
-            }
-            title="Reset crop for this clip"
-            className="ml-auto h-6 px-2 rounded-md bg-elevated border border-border-subtle text-[10px] text-text-secondary hover:text-white flex items-center gap-1 cursor-pointer"
-          >
-            <RotateCcw size={10} />
-            Reset
-          </button>
+          {hasManualCrop && onApplyCrop && (
+            <button
+              type="button"
+              onClick={() =>
+                onApplyCrop(DEFAULT_CROP, {
+                  applyToAll: false,
+                  clipId: selectedVideoClip.id,
+                })
+              }
+              title="Reset manual crop for this clip"
+              className="ml-auto h-6.5 px-2 rounded-lg bg-elevated border border-border-subtle text-[11px] text-text-secondary hover:text-white flex items-center gap-1 cursor-pointer"
+            >
+              <RotateCcw size={10} />
+              Reset Crop
+            </button>
+          )}
         </div>
       )}
 
@@ -807,8 +808,8 @@ export function Timeline({
       <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden flex items-start bg-[#09090b]">
         {/* Left Track Headers */}
         <div className="w-[74px] shrink-0 border-r border-border-subtle bg-[#0c0c0f] flex flex-col">
-          <div className="h-6 border-b border-border-subtle px-2 flex items-center text-[9px] font-mono text-text-muted sticky top-0 z-20 bg-[#0c0c0f]">
-            TIME
+          <div className="h-6 border-b border-border-subtle px-2 flex items-center text-[10px] font-medium text-text-muted sticky top-0 z-20 bg-[#0c0c0f]">
+            Time
           </div>
 
           {vLanes.map((laneIdx) => {
@@ -818,7 +819,7 @@ export function Timeline({
               <div
                 key={`vh_${laneIdx}`}
                 style={{ height: `${V_ROW_H}px` }}
-                className={`border-b border-border-subtle px-2 flex items-center gap-1.5 text-[10px] font-mono ${
+                className={`border-b border-border-subtle px-2 flex items-center gap-1.5 text-[11px] font-medium ${
                   isDropGhost
                     ? 'text-white bg-white/[0.06]'
                     : 'text-text-primary'
@@ -837,7 +838,7 @@ export function Timeline({
               <div
                 key={`ah_${laneIdx}`}
                 style={{ height: `${A_ROW_H}px` }}
-                className={`border-b border-border-subtle px-2 flex items-center gap-1.5 text-[10px] font-mono ${
+                className={`border-b border-border-subtle px-2 flex items-center gap-1.5 text-[11px] font-medium ${
                   isDropGhost
                     ? 'text-emerald-300 bg-emerald-500/10'
                     : 'text-emerald-300'
@@ -856,7 +857,7 @@ export function Timeline({
               <div
                 key={`th_${laneIdx}`}
                 style={{ height: `${T_ROW_H}px` }}
-                className={`border-b border-border-subtle px-2 flex items-center gap-1.5 text-[10px] font-mono ${
+                className={`border-b border-border-subtle px-2 flex items-center gap-1.5 text-[11px] font-medium ${
                   isDropGhost
                     ? 'text-sky-300 bg-sky-500/10'
                     : 'text-sky-300'
@@ -889,7 +890,7 @@ export function Timeline({
                   style={{ left: `${sec * pxPerSec}px` }}
                   className="absolute top-0 bottom-0 border-l border-white/10 pl-1 flex items-center pointer-events-none"
                 >
-                  <span className="tabular-timecode text-[9px] text-text-muted">
+                  <span className="tabular-nums text-[10px] text-text-muted">
                     {formatDuration(sec)}
                   </span>
                 </div>
@@ -920,7 +921,7 @@ export function Timeline({
                   }`}
                 >
                   {isDropGhost && (
-                    <div className="pointer-events-none absolute inset-0 flex items-center pl-3 text-[10px] font-mono text-text-muted">
+                    <div className="pointer-events-none absolute inset-0 flex items-center pl-3 text-[11px] text-text-muted">
                       Drop clip here to stack on V{laneIdx + 1}
                     </div>
                   )}
@@ -930,7 +931,10 @@ export function Timeline({
                     const left = Number(clip.timelineStart ?? 0) * pxPerSec;
                     const width = Math.max(24, dur * pxPerSec);
                     const isSelected = clip.id === selectedClipId;
-                    const clipCropMode = clip.crop?.mode;
+                    const isFacecamClip = clip.role === 'facecam';
+                    const isClipCropped = clip.crop?.mode === 'manual';
+                    const fcModeLabel =
+                      FACECAM_MODE_LABELS[clip.facecamConfig?.mode] || 'Facecam';
 
                     return (
                       <div
@@ -946,7 +950,9 @@ export function Timeline({
                         } ${
                           isSelected
                             ? 'bg-[#262630] border-white text-white z-10'
-                            : 'bg-[#17171d] border-white/12 text-text-primary hover:border-white/30'
+                            : isFacecamClip
+                              ? 'bg-amber-400/12 border-amber-400/35 text-amber-100 hover:border-amber-300/70'
+                              : 'bg-[#17171d] border-white/12 text-text-primary hover:border-white/30'
                         }`}
                       >
                         <div
@@ -961,16 +967,23 @@ export function Timeline({
                           <span className="text-[11px] font-medium truncate">
                             {clip.title}
                           </span>
-                          <span className="tabular-timecode text-[9px] text-text-muted">
+                          <span className="tabular-nums text-[10px] text-text-muted">
                             {dur.toFixed(1)}s
                           </span>
                         </div>
 
-                        {clipCropMode && clipCropMode !== 'fill' && (
-                          <span className="shrink-0 px-1.5 py-0.2 rounded bg-amber-400/20 border border-amber-400/35 text-[9px] font-mono font-semibold text-amber-200 uppercase">
-                            {clipCropMode === 'manual' ? 'CROP' : clipCropMode}
-                          </span>
-                        )}
+                        <div className="flex items-center gap-1 shrink-0">
+                          {isClipCropped && (
+                            <span className="px-1.5 py-0.2 rounded bg-white/15 border border-white/25 text-[9px] font-semibold text-white uppercase">
+                              Crop
+                            </span>
+                          )}
+                          {isFacecamClip && (
+                            <span className="px-1.5 py-0.2 rounded bg-amber-400/20 border border-amber-400/35 text-[9px] font-semibold text-amber-200 uppercase">
+                              {fcModeLabel}
+                            </span>
+                          )}
+                        </div>
 
                         <div
                           onPointerDown={(e) =>
@@ -1010,7 +1023,7 @@ export function Timeline({
                   }`}
                 >
                   {isDropGhost && (
-                    <div className="pointer-events-none absolute inset-0 flex items-center pl-3 text-[10px] font-mono text-emerald-300/70">
+                    <div className="pointer-events-none absolute inset-0 flex items-center pl-3 text-[11px] text-emerald-300/70">
                       Drop audio here to stack on A{laneIdx + 1}
                     </div>
                   )}
@@ -1066,26 +1079,26 @@ export function Timeline({
                           ) : (
                             <Volume2 size={10} className="shrink-0" />
                           )}
-                          <span className="text-[10px] font-mono truncate">
-                            {asset?.audioCodec?.toUpperCase() || 'AUDIO'} &middot;{' '}
+                          <span className="text-[10px] font-medium tabular-nums truncate">
+                            {(asset?.audioCodec || 'Audio').toUpperCase()} &middot;{' '}
                             {dur.toFixed(1)}s
                           </span>
                         </div>
 
                         <div className="flex items-center gap-1 shrink-0">
                           {Math.abs(speedVal - 1) > 0.01 && (
-                            <span className="px-1 py-0.2 rounded bg-amber-400/20 text-amber-200 text-[9px] font-mono font-semibold tabular-nums">
+                            <span className="px-1 py-0.2 rounded bg-amber-400/20 text-amber-200 text-[9px] font-semibold tabular-nums">
                               {speedVal.toFixed(1)}x
                             </span>
                           )}
                           <span
-                            className={`px-1.5 py-0.2 rounded text-[9px] font-mono font-semibold tabular-timecode ${
+                            className={`px-1.5 py-0.2 rounded text-[9px] font-semibold tabular-nums ${
                               isMuted
                                 ? 'bg-red-500/25 text-red-200'
                                 : 'bg-black/45 text-emerald-200 border border-emerald-400/25'
                             }`}
                           >
-                            {isMuted ? 'MUTE 0%' : `${volPct}%`}
+                            {isMuted ? 'Mute 0%' : `${volPct}%`}
                           </span>
                         </div>
 
@@ -1127,7 +1140,7 @@ export function Timeline({
                   }`}
                 >
                   {isDropGhost && (
-                    <div className="pointer-events-none absolute inset-0 flex items-center pl-3 text-[10px] font-mono text-sky-300/70">
+                    <div className="pointer-events-none absolute inset-0 flex items-center pl-3 text-[11px] text-sky-300/70">
                       Drop text or caption here to stack on T{laneIdx + 1}
                     </div>
                   )}

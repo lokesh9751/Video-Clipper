@@ -15,6 +15,7 @@ const execFileAsync = promisify(execFile);
 
 const UPLOADS_DIR = path.resolve(import.meta.dirname, '../../uploads');
 const FFPROBE_BIN = process.env.FFPROBE_PATH || 'ffprobe';
+const FFMPEG_BIN = process.env.FFMPEG_PATH || 'ffmpeg';
 const MAX_FILE_SIZE_BYTES = 500 * 1024 * 1024;
 const MAX_AUDIO_SIZE_BYTES = 120 * 1024 * 1024;
 
@@ -316,6 +317,126 @@ router.post('/:assetId/detect-facecam', async (req, res) => {
       error:
         err.message ||
         'Facecam detection failed. Confirm `npm run dev:ai` is running.',
+    });
+  }
+});
+
+// POST /api/v1/assets/:assetId/extract-facecam
+// Crops the detected/selected facecam box into a brand-new standalone MP4 asset
+router.post('/:assetId/extract-facecam', async (req, res) => {
+  const {
+    box = null,
+    projectId = null,
+    name = null,
+    startTime = null,
+    endTime = null,
+    includeAudio = false,
+  } = req.body || {};
+
+  if (!box || typeof box !== 'object') {
+    return res.status(400).json({ error: 'Crop box coordinates are required.' });
+  }
+
+  try {
+    const [rows] = await pool.query(
+      'SELECT asset_id, name, filename, duration FROM assets WHERE asset_id = ?',
+      [req.params.assetId]
+    );
+    if (rows.length === 0) {
+      return res.status(404).json({ error: 'Source asset not found.' });
+    }
+
+    const srcRow = rows[0];
+    const safeName = path.basename(srcRow.filename || '');
+    const inputPath = path.join(UPLOADS_DIR, safeName);
+    if (!fsSync.existsSync(inputPath)) {
+      return res.status(404).json({ error: 'Source file is missing on disk.' });
+    }
+
+    const clamp = (v, min, max) => Math.max(min, Math.min(max, Number(v) || 0));
+    const bw = clamp(box.w, 0.08, 1);
+    const bh = clamp(box.h, 0.08, 1);
+    const bx = clamp(box.x, 0, Math.max(0, 1 - bw));
+    const by = clamp(box.y, 0, Math.max(0, 1 - bh));
+
+    const newAssetId = crypto.randomUUID();
+    const outFilename = `${newAssetId}.mp4`;
+    const outPath = path.join(UPLOADS_DIR, outFilename);
+
+    const hasRange =
+      startTime != null &&
+      endTime != null &&
+      Number(endTime) > Number(startTime) + 0.05;
+
+    const vf = `crop=iw*${bw.toFixed(4)}:ih*${bh.toFixed(4)}:iw*${bx.toFixed(4)}:ih*${by.toFixed(4)},scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1`;
+
+    const args = ['-y'];
+    if (hasRange) {
+      const s = Math.max(0, Number(startTime));
+      const d = Math.max(0.1, Number(endTime) - s);
+      args.push('-ss', s.toFixed(3), '-t', d.toFixed(3));
+    }
+    args.push(
+      '-i',
+      inputPath,
+      '-vf',
+      vf,
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '19',
+      '-pix_fmt',
+      'yuv420p'
+    );
+
+    if (includeAudio) {
+      args.push('-c:a', 'aac', '-b:a', '128k');
+    } else {
+      args.push('-an');
+    }
+
+    args.push('-movflags', '+faststart', outPath);
+
+    try {
+      await execFileAsync(FFMPEG_BIN, args, {
+        timeout: 180000,
+        maxBuffer: 1024 * 1024 * 10,
+      });
+    } catch (ffErr) {
+      await fs.unlink(outPath).catch(() => {});
+      throw new Error(
+        ffErr?.stderr?.slice(-400) || ffErr.message || 'Facecam extraction failed.'
+      );
+    }
+
+    const stat = await fs.stat(outPath);
+    const metadata = await probeMedia(outPath);
+    const baseSrcTitle = path.parse(srcRow.name || 'clip').name;
+    const displayName =
+      String(name || `Facecam - ${baseSrcTitle}.mp4`)
+        .trim()
+        .slice(0, 255) || 'Facecam.mp4';
+
+    const asset = {
+      assetId: newAssetId,
+      name: displayName,
+      filename: outFilename,
+      mimeType: 'video/mp4',
+      url: `/uploads/${outFilename}`,
+      ...metadata,
+      sizeBytes: metadata.sizeBytes ?? stat.size,
+      uploadedAt: new Date().toISOString(),
+    };
+
+    await saveAssetToDb(asset);
+    await linkAssetToProject(projectId ? String(projectId) : null, newAssetId);
+
+    return res.status(201).json({ asset });
+  } catch (err) {
+    return res.status(500).json({
+      error: err.message || 'Could not create facecam asset.',
     });
   }
 });

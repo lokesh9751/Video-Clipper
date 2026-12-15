@@ -23,10 +23,13 @@ import {
   CAPTION_SYNC_OPTIONS,
   DEFAULT_CAPTION_SYNC,
   buildTextCssStyle,
-  getCaptionWords,
   getRatioTextScale,
   resolveEffectiveCaptionTheme,
 } from '@/utils/captionStyles';
+import {
+  computeFrameLayout,
+  renderLayoutToCanvas,
+} from '@/utils/captionCanvasRenderer';
 
 const RATIO_MAP = {
   '16:9': 16 / 9,
@@ -57,50 +60,41 @@ function getStackedSequenceDuration(clips = [], audioClips = []) {
   return Math.max(maxV, maxA);
 }
 
-function findTopActiveClip(clips = [], time = 0) {
+function findActiveClipsAt(clips = [], time = 0) {
   const t = Math.max(0, Number(time) || 0);
-  let winner = null;
+  const hits = [];
 
   for (let i = 0; i < clips.length; i++) {
     const clip = clips[i];
     const start = Number(clip.timelineStart) || 0;
-    const dur = getClipDuration(clip);
-    const end = start + dur;
-
+    const end = start + getClipDuration(clip);
     if (t >= start && t < end - 0.0001) {
-      const track = Number(clip.trackIndex) || 0;
-      if (!winner || track >= winner.track) {
-        winner = {
-          clip,
-          index: i,
-          track,
-          sourceTime: (Number(clip.sourceStart) || 0) + (t - start),
-        };
-      }
+      hits.push({
+        clip,
+        index: i,
+        track: Number(clip.trackIndex) || 0,
+        sourceTime: (Number(clip.sourceStart) || 0) + (t - start),
+      });
     }
   }
 
-  if (!winner && clips.length > 0) {
-    let last = null;
+  if (hits.length === 0 && clips.length > 0) {
     for (let i = 0; i < clips.length; i++) {
       const clip = clips[i];
       const end = (Number(clip.timelineStart) || 0) + getClipDuration(clip);
       if (Math.abs(t - end) < 0.05) {
-        const track = Number(clip.trackIndex) || 0;
-        if (!last || track >= last.track) {
-          last = {
-            clip,
-            index: i,
-            track,
-            sourceTime: Number(clip.sourceEnd) || 0,
-          };
-        }
+        hits.push({
+          clip,
+          index: i,
+          track: Number(clip.trackIndex) || 0,
+          sourceTime: Number(clip.sourceEnd) || 0,
+        });
       }
     }
-    return last;
   }
 
-  return winner;
+  hits.sort((a, b) => a.track - b.track);
+  return hits;
 }
 
 function findActiveAudioOnChannel(audioClips, trackIndex, assetId, time) {
@@ -198,11 +192,13 @@ export function VideoPreview({
   const matteRef = useRef(null);
   const stageRef = useRef(null);
   const facecamCanvasRef = useRef(null);
+  const captionCanvasRef = useRef(null);
 
   const [matteSize, setMatteSize] = useState({ width: 640, height: 360 });
   const [internalMuted, setInternalMuted] = useState(false);
   const [failedAssets, setFailedAssets] = useState({});
   const [smoothTime, setSmoothTime] = useState(timelineTime);
+  const [fontsVersion, setFontsVersion] = useState(0);
 
   const [draggingInfo, setDraggingInfo] = useState(null);
   const [resizingInfo, setResizingInfo] = useState(null);
@@ -215,6 +211,17 @@ export function VideoPreview({
 
   const aspectRatio = project.settings?.aspectRatio || '16:9';
   const targetRatio = RATIO_MAP[aspectRatio] || 16 / 9;
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || !document.fonts?.ready) return;
+    let active = true;
+    document.fonts.ready.then(() => {
+      if (active) setFontsVersion((v) => v + 1);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     const el = matteRef.current;
@@ -348,7 +355,6 @@ export function VideoPreview({
     }
   }, [selectedCaptionId, editingCaptionId]);
 
-  // Sync audio speed, pitch preservation, fade in/out, volume & seek position
   const syncAudioChannelsAt = (t, playing) => {
     const channels = audioChannelsRef.current;
     const allAudio = audioClipsRef.current;
@@ -387,7 +393,9 @@ export function VideoPreview({
         const fadeOut = Math.max(0, Number(activeAc.fadeOut) || 0);
         let fadeMult = 1;
         if (fadeIn > 0.01 && elapsed < fadeIn) fadeMult *= elapsed / fadeIn;
-        if (fadeOut > 0.01 && remaining < fadeOut) fadeMult *= remaining / fadeOut;
+        if (fadeOut > 0.01 && remaining < fadeOut) {
+          fadeMult *= remaining / fadeOut;
+        }
 
         const baseVol =
           activeAc.volume != null ? Math.max(0, Number(activeAc.volume)) : 1;
@@ -433,6 +441,7 @@ export function VideoPreview({
     }
   };
 
+  // Paused / Scrub sync: keep ALL stacked active video layers (V1 + V2 Facecam) & audio locked to timelineTime
   useEffect(() => {
     if (isPlaying) return;
 
@@ -440,37 +449,45 @@ export function VideoPreview({
     setSmoothTime(timelineTime);
 
     const currClips = clipsRef.current;
-    const hit =
-      currClips.length > 0 ? findTopActiveClip(currClips, timelineTime) : null;
-    const targetAssetId =
-      currClips.length > 0
-        ? hit?.clip?.assetId || null
-        : fallbackAssetRef.current?.assetId || null;
-    const targetSrc =
-      currClips.length > 0
-        ? hit?.sourceTime ?? 0
-        : Math.min(timelineTime, totalDurationRef.current);
+    const activeHits =
+      currClips.length > 0 ? findActiveClipsAt(currClips, timelineTime) : [];
+    const topHit =
+      activeHits.length > 0 ? activeHits[activeHits.length - 1] : null;
 
-    activeClipIdRef.current = hit?.clip?.id || null;
-    activeVideoAssetIdRef.current = targetAssetId;
+    const hitByAssetId = new Map();
+    if (currClips.length > 0) {
+      for (const h of activeHits) {
+        hitByAssetId.set(h.clip.assetId, h);
+      }
+    } else if (fallbackAssetRef.current?.assetId) {
+      hitByAssetId.set(fallbackAssetRef.current.assetId, {
+        clip: null,
+        sourceTime: Math.min(timelineTime, totalDurationRef.current),
+      });
+    }
+
+    activeClipIdRef.current = topHit?.clip?.id || null;
+    activeVideoAssetIdRef.current =
+      topHit?.clip?.assetId || fallbackAssetRef.current?.assetId || null;
 
     for (const [assetId, v] of videoRefs.current.entries()) {
       if (!v) continue;
       if (!v.paused) v.pause();
 
-      if (assetId === targetAssetId && !failedAssetsRef.current[assetId]) {
+      const h = hitByAssetId.get(assetId);
+      if (h && !failedAssetsRef.current[assetId]) {
         const clipVol =
-          hit?.clip?.volume != null
-            ? Math.max(0, Math.min(1, Number(hit.clip.volume)))
+          h.clip?.volume != null
+            ? Math.max(0, Math.min(1, Number(h.clip.volume)))
             : 1;
         v.volume = clipVol;
         v.muted = hasIndependentAudioRef.current
           ? true
-          : isMutedRef.current || Boolean(hit?.clip?.muted);
+          : isMutedRef.current || Boolean(h.clip?.muted);
 
-        if (Math.abs(v.currentTime - targetSrc) > 0.04) {
+        if (Math.abs(v.currentTime - h.sourceTime) > 0.04) {
           try {
-            v.currentTime = targetSrc;
+            v.currentTime = h.sourceTime;
           } catch {
             // handled on loadedmetadata
           }
@@ -493,6 +510,7 @@ export function VideoPreview({
     audioChannels.length,
   ]);
 
+  // Master 60fps Playback Engine — plays stacked V1 + V2 Facecam layers in lockstep
   useEffect(() => {
     if (!isPlaying) return undefined;
 
@@ -505,9 +523,9 @@ export function VideoPreview({
     liveTimeRef.current = startT;
     setSmoothTime(startT);
 
-    const pauseAllVideosExcept = (keepAssetId) => {
+    const pauseVideosOutside = (keepAssetIds) => {
       for (const [assetId, v] of videoRefs.current.entries()) {
-        if (v && assetId !== keepAssetId && !v.paused) {
+        if (v && !keepAssetIds.has(assetId) && !v.paused) {
           v.pause();
         }
       }
@@ -522,53 +540,78 @@ export function VideoPreview({
       }
     };
 
-    const activateVideoHit = (hit, allowContiguousNoSeek) => {
-      if (!hit) {
-        pauseAllVideosExcept(null);
+    const syncStackedVideosAt = (
+      activeHits,
+      clockAssetId,
+      allowContiguousNoSeek
+    ) => {
+      const keepIds = new Set(activeHits.map((h) => h.clip.assetId));
+      pauseVideosOutside(keepIds);
+
+      for (let i = 0; i < activeHits.length; i++) {
+        const { clip, sourceTime } = activeHits[i];
+        const v = videoRefs.current.get(clip.assetId);
+        if (!v || failedAssetsRef.current[clip.assetId]) continue;
+
+        const isClock = clip.assetId === clockAssetId;
+        v.volume =
+          clip.volume != null
+            ? Math.max(0, Math.min(1, Number(clip.volume)))
+            : 1;
+        v.muted =
+          hasIndependentAudioRef.current ||
+          !isClock ||
+          isMutedRef.current ||
+          Boolean(clip.muted);
+
+        const drift = Math.abs(v.currentTime - sourceTime);
+        const maxDrift = isClock
+          ? allowContiguousNoSeek
+            ? 0.16
+            : 0.05
+          : 0.22;
+
+        if (!v.seeking && drift > maxDrift) {
+          try {
+            v.currentTime = sourceTime;
+          } catch {
+            // wait for metadata
+          }
+        }
+
+        if (v.paused && (v.readyState >= 2 || !allowContiguousNoSeek)) {
+          v.play().catch(() => {});
+        }
+      }
+    };
+
+    const activateVideoStack = (activeHits, allowContiguousNoSeek) => {
+      if (!activeHits || activeHits.length === 0) {
+        pauseVideosOutside(new Set());
         activeClipIdRef.current = null;
         activeVideoAssetIdRef.current = null;
         return null;
       }
 
-      const { clip, sourceTime } = hit;
-      const v = videoRefs.current.get(clip.assetId);
-      pauseAllVideosExcept(clip.assetId);
+      const topHit = activeHits[activeHits.length - 1];
+      const sameClockAsset =
+        activeVideoAssetIdRef.current === topHit.clip.assetId;
+      activeClipIdRef.current = topHit.clip.id;
+      activeVideoAssetIdRef.current = topHit.clip.assetId;
 
-      const sameAsset = activeVideoAssetIdRef.current === clip.assetId;
-      activeClipIdRef.current = clip.id;
-      activeVideoAssetIdRef.current = clip.assetId;
+      syncStackedVideosAt(
+        activeHits,
+        topHit.clip.assetId,
+        allowContiguousNoSeek && sameClockAsset
+      );
 
-      if (!v || failedAssetsRef.current[clip.assetId]) return null;
-
-      v.volume =
-        clip.volume != null
-          ? Math.max(0, Math.min(1, Number(clip.volume)))
-          : 1;
-      v.muted = hasIndependentAudioRef.current
-        ? true
-        : isMutedRef.current || Boolean(clip.muted);
-
-      const drift = Math.abs(v.currentTime - sourceTime);
-      const isContiguous = allowContiguousNoSeek && sameAsset && drift < 0.16;
-
-      if (!isContiguous && drift > 0.05) {
-        try {
-          v.currentTime = sourceTime;
-        } catch {
-          // wait for metadata
-        }
-      }
-
-      if (v.paused) {
-        v.play().catch(() => {});
-      }
-      return v;
+      return videoRefs.current.get(topHit.clip.assetId) || null;
     };
 
     const initClips = clipsRef.current;
     if (initClips.length > 0) {
-      const initHit = findTopActiveClip(initClips, startT);
-      activateVideoHit(initHit, false);
+      const initHits = findActiveClipsAt(initClips, startT);
+      activateVideoStack(initHits, false);
     } else if (fallbackAssetRef.current) {
       const fb = fallbackAssetRef.current;
       const v = videoRefs.current.get(fb.assetId);
@@ -624,7 +667,9 @@ export function VideoPreview({
         }
       } else {
         const t = liveTimeRef.current;
-        const hit = findTopActiveClip(currClips, t);
+        const activeHits = findActiveClipsAt(currClips, t);
+        const hit =
+          activeHits.length > 0 ? activeHits[activeHits.length - 1] : null;
 
         if (hit) {
           const { clip } = hit;
@@ -633,15 +678,37 @@ export function VideoPreview({
           const v = videoRefs.current.get(clip.assetId);
 
           if (activeClipIdRef.current !== clip.id) {
-            activateVideoHit(hit, true);
-          } else if (v && !failedAssetsRef.current[clip.assetId]) {
-            v.volume =
-              clip.volume != null
-                ? Math.max(0, Math.min(1, Number(clip.volume)))
-                : 1;
-            v.muted = hasIndependentAudioRef.current
-              ? true
-              : isMutedRef.current || Boolean(clip.muted);
+            activateVideoStack(activeHits, true);
+          } else {
+            const keepIds = new Set(activeHits.map((h) => h.clip.assetId));
+            pauseVideosOutside(keepIds);
+            for (let i = 0; i < activeHits.length; i++) {
+              const h = activeHits[i];
+              const lv = videoRefs.current.get(h.clip.assetId);
+              if (!lv || failedAssetsRef.current[h.clip.assetId]) continue;
+              if (h.clip.id === clip.id) {
+                lv.volume =
+                  h.clip.volume != null
+                    ? Math.max(0, Math.min(1, Number(h.clip.volume)))
+                    : 1;
+                lv.muted = hasIndependentAudioRef.current
+                  ? true
+                  : isMutedRef.current || Boolean(h.clip.muted);
+              } else {
+                lv.muted = true;
+                const drift = Math.abs(lv.currentTime - h.sourceTime);
+                if (!lv.seeking && drift > 0.22) {
+                  try {
+                    lv.currentTime = h.sourceTime;
+                  } catch {
+                    // ignore
+                  }
+                }
+                if (lv.paused && !lv.seeking && lv.readyState >= 2) {
+                  lv.play().catch(() => {});
+                }
+              }
+            }
           }
 
           if (v && !failedAssetsRef.current[clip.assetId]) {
@@ -667,13 +734,20 @@ export function VideoPreview({
 
                   const probeT = clipEnd + 0.004;
                   liveTimeRef.current = probeT;
-                  const nextHit = findTopActiveClip(currClips, probeT);
-                  activateVideoHit(nextHit, true);
+                  const nextHits = findActiveClipsAt(currClips, probeT);
+                  activateVideoStack(nextHits, true);
                 } else {
                   liveTimeRef.current = Math.min(currTotal, mappedT);
-                  const topNow = findTopActiveClip(currClips, liveTimeRef.current);
+                  const nextHitsNow = findActiveClipsAt(
+                    currClips,
+                    liveTimeRef.current
+                  );
+                  const topNow =
+                    nextHitsNow.length > 0
+                      ? nextHitsNow[nextHitsNow.length - 1]
+                      : null;
                   if (topNow && topNow.clip.id !== clip.id) {
-                    activateVideoHit(topNow, true);
+                    activateVideoStack(nextHitsNow, true);
                   }
                 }
               }
@@ -684,7 +758,7 @@ export function VideoPreview({
             liveTimeRef.current = Math.min(currTotal, t + dt);
           }
         } else {
-          pauseAllVideosExcept(null);
+          pauseVideosOutside(new Set());
           activeClipIdRef.current = null;
           activeVideoAssetIdRef.current = null;
 
@@ -700,9 +774,9 @@ export function VideoPreview({
           liveTimeRef.current = nextT;
         }
 
-        const currAsset = activeVideoAssetIdRef.current;
+        const activeAssetSet = new Set(activeHits.map((h) => h.clip.assetId));
         for (const asset of videoPoolRef.current) {
-          if (asset.assetId === currAsset) continue;
+          if (activeAssetSet.has(asset.assetId)) continue;
           const v = videoRefs.current.get(asset.assetId);
           if (!v || !v.paused || v.seeking) continue;
           const upcoming = findNextUpcomingVideo(
@@ -748,7 +822,14 @@ export function VideoPreview({
 
   const liveTime = isPlaying ? smoothTime : timelineTime;
 
-  const activeHit = hasClips ? findTopActiveClip(clips, liveTime) : null;
+  const activeStack = hasClips ? findActiveClipsAt(clips, liveTime) : [];
+  const activeHit =
+    activeStack.length > 0 ? activeStack[activeStack.length - 1] : null;
+  const primaryDisplayHit =
+    activeStack.find((h) => h.clip.role !== 'facecam') || activeHit;
+  const activeFacecamHit =
+    activeStack.find((h) => h.clip.role === 'facecam') || null;
+
   const activeAsset = hasClips
     ? activeHit
       ? project.assets[activeHit.clip.assetId]
@@ -758,18 +839,24 @@ export function VideoPreview({
   const activePlaybackError = activeAssetId ? failedAssets[activeAssetId] : null;
   const fps = activeAsset?.fps || project.settings?.fps || 30;
 
-  const activeCrop =
-    activeHit?.clip?.crop || project.settings?.cropLayout || null;
-  const cropMode = activeCrop?.mode || 'fill';
+  // Legacy single-clip split/pip support when no stacked layerRect clips exist
+  const hasLayerRectStack = activeStack.some((h) => Boolean(h.clip?.layerRect));
+  const legacyCrop = hasLayerRectStack
+    ? null
+    : activeHit?.clip?.crop || project.settings?.cropLayout || null;
+  const legacyCropMode =
+    legacyCrop?.mode === 'split' || legacyCrop?.mode === 'pip'
+      ? legacyCrop.mode
+      : 'fill';
   const splitRatio = Math.max(
     0.2,
-    Math.min(0.65, Number(activeCrop?.splitRatio ?? 0.36))
+    Math.min(0.65, Number(legacyCrop?.splitRatio ?? 0.36))
   );
   const splitTopH = Math.round(stageHeight * splitRatio);
   const splitBotH = stageHeight - splitTopH;
 
   useEffect(() => {
-    if (cropMode !== 'split' && cropMode !== 'pip') return undefined;
+    if (legacyCropMode !== 'split' && legacyCropMode !== 'pip') return undefined;
     let rafId = 0;
 
     const drawFacecam = () => {
@@ -782,7 +869,7 @@ export function VideoPreview({
         v.videoWidth > 0 &&
         v.videoHeight > 0
       ) {
-        const fc = activeCrop?.facecam || {
+        const fc = legacyCrop?.facecam || {
           x: 0.01,
           y: 0.02,
           w: 0.27,
@@ -827,18 +914,63 @@ export function VideoPreview({
       if (rafId) window.cancelAnimationFrame(rafId);
     };
   }, [
-    cropMode,
+    legacyCropMode,
     activeAssetId,
-    activeCrop,
+    legacyCrop,
     isPlaying,
     liveTime,
     stageWidth,
     stageHeight,
   ]);
 
-  const activeCaption = showCaptions
-    ? getActiveCaption(project.captions, liveTime)
-    : null;
+  // Shared 1:1 WYSIWYG Canvas layout for both Captions & Text Overlays
+  const frameLayout = useMemo(
+    () =>
+      computeFrameLayout({
+        width: stageWidth,
+        height: stageHeight,
+        aspectRatio,
+        time: liveTime,
+        project,
+        showCaptions: Boolean(showCaptions && activeAsset && !activePlaybackError),
+      }),
+    [
+      stageWidth,
+      stageHeight,
+      aspectRatio,
+      liveTime,
+      project,
+      showCaptions,
+      activeAsset,
+      activePlaybackError,
+      fontsVersion,
+    ]
+  );
+
+  useEffect(() => {
+    const canvas = captionCanvasRef.current;
+    if (!canvas) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const targetW = Math.max(2, Math.round(stageWidth * dpr));
+    const targetH = Math.max(2, Math.round(stageHeight * dpr));
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, stageWidth, stageHeight);
+    renderLayoutToCanvas(ctx, frameLayout, {
+      excludeCaptionId: editingCaptionId,
+      excludeOverlayId: editingOverlayId,
+    });
+  }, [frameLayout, stageWidth, stageHeight, editingCaptionId, editingOverlayId]);
+
+  const activeCaption =
+    showCaptions && activeAsset && !activePlaybackError
+      ? getActiveCaption(project.captions, liveTime)
+      : null;
 
   const captionTheme = resolveEffectiveCaptionTheme(
     project.settings,
@@ -860,33 +992,22 @@ export function VideoPreview({
     Math.round((captionBoxWidthPct / 100) * stageWidth)
   );
 
-  const activeCaptionWords = useMemo(
-    () => (activeCaption ? getCaptionWords(activeCaption) : []),
-    [activeCaption]
-  );
-
-  const activeWordIdx = useMemo(() => {
-    if (!captionTheme.wordHighlight || activeCaptionWords.length === 0) {
-      return -1;
-    }
-    const idx = activeCaptionWords.findIndex(
-      (w) => liveTime >= w.start - 0.03 && liveTime <= w.end + 0.03
-    );
-    if (idx >= 0) return idx;
-    let lastStarted = -1;
-    for (let i = 0; i < activeCaptionWords.length; i++) {
-      if (liveTime >= activeCaptionWords[i].start) lastStarted = i;
-    }
-    return lastStarted;
-  }, [captionTheme.wordHighlight, activeCaptionWords, liveTime]);
-
   const activeOverlays = (project.textOverlays || []).filter(
     (item) =>
       liveTime >= Number(item.start ?? 0) &&
       liveTime <= Number(item.end ?? 0)
   );
 
-  const activeClipMuted = Boolean(activeHit?.clip?.muted);
+  const overlayBoxById = useMemo(() => {
+    const map = new Map();
+    for (const ov of frameLayout.overlays || []) {
+      map.set(ov.id, ov.box);
+    }
+    return map;
+  }, [frameLayout.overlays]);
+
+  const captionBox = frameLayout.caption?.box || null;
+  const activeClipMuted = Boolean(primaryDisplayHit?.clip?.muted);
 
   const startStageDrag = (e, { id, initialX, initialY, onCommit }) => {
     const stageEl = stageRef.current;
@@ -943,7 +1064,7 @@ export function VideoPreview({
 
     const startX = e.clientX;
     const startY = e.clientY;
-    setResizingInfo({ id, label: `SIZE ${origSize}px` });
+    setResizingInfo({ id, label: `Size ${origSize}px` });
 
     const onMove = (moveEvt) => {
       const dx = (moveEvt.clientX - startX) * sx;
@@ -953,7 +1074,7 @@ export function VideoPreview({
         Math.max(12, Math.min(120, origSize + deltaPx))
       );
 
-      setResizingInfo({ id, label: `SIZE ${nextSize}px` });
+      setResizingInfo({ id, label: `Size ${nextSize}px` });
       onCommit(nextSize);
     };
 
@@ -983,7 +1104,7 @@ export function VideoPreview({
     const origWidthPct = Math.max(22, Math.min(96, Math.round(measuredPct)));
     const startX = e.clientX;
 
-    setResizingInfo({ id, label: `WIDTH ${origWidthPct}%` });
+    setResizingInfo({ id, label: `Width ${origWidthPct}%` });
 
     const onMove = (moveEvt) => {
       const dx = moveEvt.clientX - startX;
@@ -992,7 +1113,7 @@ export function VideoPreview({
         Math.max(22, Math.min(96, origWidthPct + deltaPct))
       );
 
-      setResizingInfo({ id, label: `WIDTH ${nextWidthPct}%` });
+      setResizingInfo({ id, label: `Width ${nextWidthPct}%` });
       onCommit(nextWidthPct);
     };
 
@@ -1086,7 +1207,7 @@ export function VideoPreview({
         ? 'Sync all'
         : `Sync ${syncedCount}/${CAPTION_SYNC_OPTIONS.length}`;
 
-  const toolbarBelow = captionY < 20;
+  const toolbarBelow = captionBox ? captionBox.top < 36 : captionY < 20;
 
   const isSyncMenuVisible =
     showSyncMenu &&
@@ -1107,7 +1228,7 @@ export function VideoPreview({
       }`}
     >
       <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] font-semibold text-white">
+        <span className="font-display text-[11px] font-semibold text-white">
           Apply to all captions
         </span>
         <div className="flex items-center gap-1.5">
@@ -1121,7 +1242,7 @@ export function VideoPreview({
                 color: !allSynced,
               })
             }
-            className="text-[10px] font-mono text-amber-300 hover:text-amber-200 cursor-pointer"
+            className="text-[11px] font-medium text-amber-300 hover:text-amber-200 cursor-pointer"
           >
             {allSynced ? 'None' : 'All'}
           </button>
@@ -1195,24 +1316,33 @@ export function VideoPreview({
         }}
         className="flex-1 min-h-0 flex items-center justify-center bg-[#070709] overflow-hidden relative"
       >
-        {hasClips && activeHit && (
-          <div className="absolute top-2.5 left-3 z-20 px-2 py-0.5 rounded-md bg-black/75 border border-white/10 text-[10px] font-mono text-text-secondary pointer-events-none flex items-center gap-1.5">
-            <span>V{activeHit.track + 1}</span>
+        {hasClips && primaryDisplayHit && (
+          <div className="absolute top-2.5 left-3 z-20 px-2.5 py-0.5 rounded-md bg-black/75 border border-white/10 text-[11px] font-medium text-text-secondary pointer-events-none flex items-center gap-1.5">
+            <span className="text-text-primary">
+              V{primaryDisplayHit.track + 1}
+            </span>
             <span className="text-text-muted">&middot;</span>
-            <span className="truncate max-w-[200px]">{activeHit.clip.title}</span>
+            <span className="truncate max-w-[180px]">
+              {primaryDisplayHit.clip.title}
+            </span>
+            {activeFacecamHit && (
+              <span className="px-1.5 py-0.2 rounded bg-amber-400/20 border border-amber-400/35 text-[10px] font-semibold text-amber-200">
+                + Facecam
+              </span>
+            )}
             {!hasIndependentAudio && activeClipMuted && (
-              <span className="text-status-error">MUTED</span>
+              <span className="text-status-error">Muted</span>
             )}
           </div>
         )}
 
         {draggingInfo && (
-          <div className="absolute top-2.5 right-3 z-20 px-2 py-0.5 rounded-md bg-white text-[#09090b] text-[10px] font-mono font-semibold pointer-events-none">
+          <div className="absolute top-2.5 right-3 z-20 px-2 py-0.5 rounded-md bg-white text-[#09090b] text-[11px] font-semibold tabular-nums pointer-events-none">
             X {Math.round(draggingInfo.x)}% &middot; Y {Math.round(draggingInfo.y)}%
           </div>
         )}
         {resizingInfo && (
-          <div className="absolute top-2.5 right-3 z-20 px-2 py-0.5 rounded-md bg-white text-[#09090b] text-[10px] font-mono font-semibold pointer-events-none">
+          <div className="absolute top-2.5 right-3 z-20 px-2 py-0.5 rounded-md bg-white text-[#09090b] text-[11px] font-semibold tabular-nums pointer-events-none">
             {resizingInfo.label}
           </div>
         )}
@@ -1225,11 +1355,11 @@ export function VideoPreview({
           style={{ width: `${stageWidth}px`, height: `${stageHeight}px` }}
           className="relative overflow-visible transition-[width,height] duration-150"
         >
-          {/* Clipped Media Frame with Crop & Streamer Facecam Support */}
+          {/* Clipped Media Frame */}
           <div className="absolute inset-0 bg-black rounded-lg border border-white/10 overflow-hidden shadow-2xl flex items-center justify-center">
             <div
               style={
-                cropMode === 'split'
+                !hasLayerRectStack && legacyCropMode === 'split'
                   ? {
                       position: 'absolute',
                       left: 0,
@@ -1242,109 +1372,196 @@ export function VideoPreview({
               }
             >
               {videoPool.map((asset) => {
+                const layerHit = hasClips
+                  ? activeStack.find((h) => h.clip.assetId === asset.assetId)
+                  : asset.assetId === activeAssetId
+                    ? { clip: null, track: 0 }
+                    : null;
+
                 const isVisible =
-                  asset.assetId === activeAssetId && !activePlaybackError;
-                const box =
-                  cropMode === 'split' || cropMode === 'pip'
-                    ? activeCrop?.gameplay
-                    : cropMode === 'manual'
-                      ? activeCrop?.manualBox
+                  Boolean(layerHit) && !failedAssets[asset.assetId];
+                const clipObj = layerHit?.clip || null;
+                const lr = clipObj?.layerRect || null;
+
+                // Resolve manual crop for this layer (works both standalone AND combined with layerRect!)
+                const effectiveCrop =
+                  clipObj?.crop ||
+                  (clipObj?.role !== 'facecam'
+                    ? project.settings?.cropLayout
+                    : null);
+                const manualBox =
+                  effectiveCrop?.mode === 'manual' && effectiveCrop?.manualBox
+                    ? effectiveCrop.manualBox
+                    : !hasLayerRectStack &&
+                        (legacyCropMode === 'split' || legacyCropMode === 'pip')
+                      ? legacyCrop?.gameplay
                       : null;
-                const cW = stageWidth;
-                const cH = cropMode === 'split' ? splitBotH : stageHeight;
-                const customStyle = box
-                  ? getCroppedVideoStyle(asset, box, cW, cH)
+
+                // Compute exact pixel container dimensions for this layer
+                const layerW = lr
+                  ? Math.max(2, Math.round(Number(lr.w ?? 1) * stageWidth))
+                  : stageWidth;
+                const layerH = lr
+                  ? Math.max(2, Math.round(Number(lr.h ?? 1) * stageHeight))
+                  : !hasLayerRectStack && legacyCropMode === 'split'
+                    ? splitBotH
+                    : stageHeight;
+
+                const innerCropStyle = manualBox
+                  ? getCroppedVideoStyle(asset, manualBox, layerW, layerH)
                   : undefined;
 
-                return (
-                  <video
-                    key={asset.assetId}
-                    ref={(node) => {
-                      if (node) videoRefs.current.set(asset.assetId, node);
-                      else videoRefs.current.delete(asset.assetId);
-                    }}
-                    src={resolveMediaUrl(asset.url)}
-                    playsInline
-                    muted={hasIndependentAudio || isMuted}
-                    preload="auto"
-                    style={customStyle}
-                    onClick={() => {
-                      setEditingOverlayId(null);
-                      setEditingCaptionId(null);
-                      setShowSyncMenu(false);
-                      togglePlay();
-                    }}
-                    onLoadedMetadata={(e) => {
-                      const v = e.currentTarget;
-                      if (asset.assetId === activeAssetId && !isPlaying) {
-                        const hit = hasClips
-                          ? findTopActiveClip(
-                              clipsRef.current,
-                              liveTimeRef.current
-                            )
-                          : null;
-                        const srcT = hasClips
-                          ? hit?.sourceTime ?? 0
-                          : liveTimeRef.current;
-                        try {
-                          v.currentTime = srcT;
-                        } catch {
-                          // ignore
-                        }
-                      }
-                    }}
-                    onError={() =>
-                      setFailedAssets((prev) => ({
-                        ...prev,
-                        [asset.assetId]:
-                          'Your browser cannot natively decode this container or video codec.',
-                      }))
+                const isTopSplit =
+                  lr &&
+                  !lr.rounded &&
+                  (lr.dividerEdge === 'bottom' ||
+                    (Number(lr.y || 0) <= 0.01 &&
+                      Number(lr.h || 1) < 0.99 &&
+                      Number(lr.w || 1) >= 0.98));
+
+                const wrapperStyle = lr
+                  ? {
+                      left: `${Number(lr.x || 0) * 100}%`,
+                      top: `${Number(lr.y || 0) * 100}%`,
+                      width: `${Number(lr.w || 1) * 100}%`,
+                      height: `${Number(lr.h || 1) * 100}%`,
+                      borderRadius: lr.rounded ? '8px' : undefined,
+                      border: lr.rounded
+                        ? '1px solid rgba(255,255,255,0.25)'
+                        : undefined,
+                      borderBottom: isTopSplit
+                        ? '1px solid rgba(255,255,255,0.22)'
+                        : undefined,
+                      borderRight:
+                        lr.dividerEdge === 'right'
+                          ? '1px solid rgba(255,255,255,0.22)'
+                          : undefined,
+                      borderLeft:
+                        lr.dividerEdge === 'left'
+                          ? '1px solid rgba(255,255,255,0.22)'
+                          : undefined,
+                      boxShadow: lr.rounded
+                        ? '0 10px 28px rgba(0,0,0,0.65)'
+                        : undefined,
+                      zIndex: 10 + (layerHit?.track || 0),
                     }
-                    className={`absolute ${
-                      customStyle ? '' : 'inset-0 w-full h-full object-cover'
-                    } ${
+                  : {
+                      inset: 0,
+                      zIndex: 10 + (layerHit?.track || 0),
+                    };
+
+                return (
+                  <div
+                    key={asset.assetId}
+                    style={wrapperStyle}
+                    className={`absolute overflow-hidden ${
                       isVisible
-                        ? 'opacity-100 z-10 cursor-pointer'
+                        ? 'opacity-100'
                         : 'opacity-0 z-0 pointer-events-none'
                     }`}
-                  />
+                  >
+                    <video
+                      ref={(node) => {
+                        if (node) videoRefs.current.set(asset.assetId, node);
+                        else videoRefs.current.delete(asset.assetId);
+                      }}
+                      src={resolveMediaUrl(asset.url)}
+                      playsInline
+                      muted={hasIndependentAudio || isMuted}
+                      preload="auto"
+                      style={innerCropStyle}
+                      onClick={() => {
+                        setEditingOverlayId(null);
+                        setEditingCaptionId(null);
+                        setShowSyncMenu(false);
+                        togglePlay();
+                      }}
+                      onLoadedMetadata={(e) => {
+                        const v = e.currentTarget;
+                        if (!isPlaying) {
+                          const hitsNow = hasClips
+                            ? findActiveClipsAt(
+                                clipsRef.current,
+                                liveTimeRef.current
+                              )
+                            : [];
+                          const match = hitsNow.find(
+                            (h) => h.clip.assetId === asset.assetId
+                          );
+                          if (
+                            match ||
+                            (!hasClips && asset.assetId === activeAssetId)
+                          ) {
+                            const srcT = match
+                              ? match.sourceTime
+                              : liveTimeRef.current;
+                            try {
+                              v.currentTime = srcT;
+                            } catch {
+                              // ignore
+                            }
+                          }
+                        }
+                      }}
+                      onError={() =>
+                        setFailedAssets((prev) => ({
+                          ...prev,
+                          [asset.assetId]:
+                            'Your browser cannot natively decode this container or video codec.',
+                        }))
+                      }
+                      className={`absolute ${
+                        innerCropStyle ? '' : 'inset-0 w-full h-full object-cover'
+                      } cursor-pointer`}
+                    />
+                  </div>
                 );
               })}
             </div>
 
-            {activeAsset && !activePlaybackError && cropMode === 'split' && (
-              <canvas
-                ref={facecamCanvasRef}
-                width={Math.max(2, stageWidth)}
-                height={Math.max(2, splitTopH)}
-                onClick={togglePlay}
-                style={{
-                  position: 'absolute',
-                  left: 0,
-                  top: 0,
-                  width: `${stageWidth}px`,
-                  height: `${splitTopH}px`,
-                }}
-                className="z-12 border-b border-white/15 cursor-pointer bg-black"
-              />
-            )}
-
-            {activeAsset &&
+            {!hasLayerRectStack &&
+              activeAsset &&
               !activePlaybackError &&
-              cropMode === 'pip' &&
+              legacyCropMode === 'split' && (
+                <canvas
+                  ref={facecamCanvasRef}
+                  width={Math.max(2, stageWidth)}
+                  height={Math.max(2, splitTopH)}
+                  onClick={togglePlay}
+                  style={{
+                    position: 'absolute',
+                    left: 0,
+                    top: 0,
+                    width: `${stageWidth}px`,
+                    height: `${splitTopH}px`,
+                  }}
+                  className="z-12 border-b border-white/15 cursor-pointer bg-black"
+                />
+              )}
+
+            {!hasLayerRectStack &&
+              activeAsset &&
+              !activePlaybackError &&
+              legacyCropMode === 'pip' &&
               (() => {
                 const pipScale = Math.max(
                   0.18,
-                  Math.min(0.55, Number(activeCrop?.pipScale ?? 0.34))
+                  Math.min(0.55, Number(legacyCrop?.pipScale ?? 0.34))
                 );
                 const pipW = Math.round(stageWidth * pipScale);
                 const pipH = Math.round(pipW * 0.75);
                 const pipX = Math.round(
-                  Math.max(0, Math.min(0.96, Number(activeCrop?.pipX ?? 0.04))) *
+                  Math.max(
+                    0,
+                    Math.min(0.96, Number(legacyCrop?.pipX ?? 0.04))
+                  ) *
                     (stageWidth - pipW)
                 );
                 const pipY = Math.round(
-                  Math.max(0, Math.min(0.96, Number(activeCrop?.pipY ?? 0.04))) *
+                  Math.max(
+                    0,
+                    Math.min(0.96, Number(legacyCrop?.pipY ?? 0.04))
+                  ) *
                     (stageHeight - pipH)
                 );
                 return (
@@ -1365,6 +1582,18 @@ export function VideoPreview({
                 );
               })()}
 
+            {/* Exact 1:1 WYSIWYG Caption & Text Overlay Canvas (identical to MP4 export) */}
+            <canvas
+              ref={captionCanvasRef}
+              style={{
+                position: 'absolute',
+                inset: 0,
+                width: `${stageWidth}px`,
+                height: `${stageHeight}px`,
+              }}
+              className="z-14 pointer-events-none"
+            />
+
             {!activeAsset ? (
               <div className="relative z-10 w-full h-full flex flex-col items-center justify-center gap-1.5 select-none px-4 text-center">
                 <Film size={20} strokeWidth={1.5} className="text-text-muted" />
@@ -1374,7 +1603,7 @@ export function VideoPreview({
                     : `${aspectRatio} preview canvas`}
                 </span>
                 {!hasAnyTimeline && (
-                  <span className="text-[11px] font-mono text-text-muted">
+                  <span className="text-[11px] text-text-muted">
                     Import a video in Media and add it to the timeline
                   </span>
                 )}
@@ -1406,7 +1635,7 @@ export function VideoPreview({
 
           {dockSyncOutsideStage && syncMenuCard}
 
-          {/* 1. Interactive Custom Text Overlays */}
+          {/* 1. Interactive Hit-Boxes & Handles for Custom Text Overlays */}
           {activeOverlays.map((overlay) => {
             const isSelected = overlay.id === selectedOverlayId;
             const isEditing = overlay.id === editingOverlayId;
@@ -1418,6 +1647,7 @@ export function VideoPreview({
               72,
               Math.round((ovBoxWidthPct / 100) * stageWidth)
             );
+            const ovBox = overlayBoxById.get(overlay.id);
 
             return (
               <div
@@ -1429,18 +1659,27 @@ export function VideoPreview({
                   onSelectOverlay?.(overlay.id);
                   setEditingOverlayId(overlay.id);
                 }}
-                style={{
-                  left: `${overlay.x ?? 50}%`,
-                  top: `${overlay.y ?? 20}%`,
-                  width: 'max-content',
-                  maxWidth: `${ovMaxWidthPx}px`,
-                }}
+                style={
+                  ovBox && !isEditing
+                    ? {
+                        left: `${ovBox.left}px`,
+                        top: `${ovBox.top}px`,
+                        width: `${ovBox.boxW}px`,
+                        height: `${ovBox.boxH}px`,
+                      }
+                    : {
+                        left: `${overlay.x ?? 50}%`,
+                        top: `${overlay.y ?? 20}%`,
+                        width: `${ovMaxWidthPx}px`,
+                        transform: 'translate(-50%, -50%)',
+                      }
+                }
                 title={
                   isEditing
                     ? undefined
                     : 'Drag to move · Side edges for width · Corners for font size · Double-click to edit'
                 }
-                className={`absolute -translate-x-1/2 -translate-y-1/2 z-15 text-center select-none touch-none ${
+                className={`absolute z-15 select-none touch-none ${
                   isEditing
                     ? 'cursor-text ring-2 ring-sky-400 rounded-lg'
                     : isDragging
@@ -1482,7 +1721,7 @@ export function VideoPreview({
                   </div>
                 )}
 
-                {isEditing ? (
+                {isEditing && (
                   <textarea
                     autoFocus
                     rows={Math.max(
@@ -1510,13 +1749,6 @@ export function VideoPreview({
                     }}
                     className="text-center overflow-hidden select-text block"
                   />
-                ) : (
-                  <span
-                    className="block whitespace-pre-wrap break-words"
-                    style={textStyle}
-                  >
-                    {overlay.text || 'Double-click to type'}
-                  </span>
                 )}
 
                 {isSelected && !isEditing && (
@@ -1576,7 +1808,7 @@ export function VideoPreview({
             );
           })}
 
-          {/* 2. Interactive Captions */}
+          {/* 2. Interactive Hit-Box & Handles for Active Caption */}
           {activeAsset && !activePlaybackError && activeCaption && (
             <div
               onPointerDown={(e) => handleCaptionPointerDown(e, activeCaption)}
@@ -1587,18 +1819,27 @@ export function VideoPreview({
                 setShowSyncMenu(false);
                 setEditingCaptionId(activeCaption.id);
               }}
-              style={{
-                left: `${captionX}%`,
-                top: `${captionY}%`,
-                width: 'max-content',
-                maxWidth: `${captionMaxWidthPx}px`,
-              }}
+              style={
+                captionBox && !isCaptionEditing
+                  ? {
+                      left: `${captionBox.left}px`,
+                      top: `${captionBox.top}px`,
+                      width: `${captionBox.boxW}px`,
+                      height: `${captionBox.boxH}px`,
+                    }
+                  : {
+                      left: `${captionX}%`,
+                      top: `${captionY}%`,
+                      width: `${captionMaxWidthPx}px`,
+                      transform: 'translate(-50%, -50%)',
+                    }
+              }
               title={
                 isCaptionEditing
                   ? undefined
                   : 'Drag to move · Side edges for width · Corners for font size · Double-click to edit'
               }
-              className={`absolute -translate-x-1/2 -translate-y-1/2 z-15 text-center select-none touch-none ${
+              className={`absolute z-15 select-none touch-none ${
                 isCaptionEditing
                   ? 'cursor-text ring-2 ring-amber-400 rounded-lg'
                   : isCaptionDragging
@@ -1676,7 +1917,7 @@ export function VideoPreview({
                   </div>
                 )}
 
-              {isCaptionEditing ? (
+              {isCaptionEditing && (
                 <textarea
                   autoFocus
                   rows={2}
@@ -1703,39 +1944,6 @@ export function VideoPreview({
                   }}
                   className="text-center overflow-hidden select-text block"
                 />
-              ) : (
-                <div
-                  className="text-center break-words"
-                  style={captionCssStyle}
-                >
-                  {captionTheme.wordHighlight &&
-                  activeCaptionWords.length > 0 ? (
-                    <span className="inline-flex flex-wrap justify-center gap-x-[0.28em] gap-y-0.5">
-                      {activeCaptionWords.map((w, idx) => {
-                        const isSpoken = idx === activeWordIdx;
-                        const isPast =
-                          activeWordIdx >= 0 && idx < activeWordIdx;
-                        return (
-                          <span
-                            key={`${w.word}_${idx}`}
-                            style={{
-                              color: isSpoken
-                                ? captionTheme.highlightColor || '#facc15'
-                                : captionTheme.color || '#ffffff',
-                              opacity: isSpoken ? 1 : isPast ? 0.92 : 0.72,
-                              transform: isSpoken ? 'scale(1.08)' : 'scale(1)',
-                            }}
-                            className="inline-block transition-transform duration-75"
-                          >
-                            {w.word}
-                          </span>
-                        );
-                      })}
-                    </span>
-                  ) : (
-                    activeCaption.text
-                  )}
-                </div>
               )}
 
               {isCaptionSelected && !isCaptionEditing && (
@@ -1819,7 +2027,7 @@ export function VideoPreview({
 
       {/* Transport Bar */}
       <div className="h-10 shrink-0 bg-base px-3 flex items-center justify-between gap-2">
-        <div className="tabular-timecode text-[12px] text-text-primary">
+        <div className="tabular-nums text-[12px] font-medium text-text-primary">
           {formatTimecode(liveTime, fps)}
           <span className="text-text-muted">
             {' '}
@@ -1880,7 +2088,7 @@ export function VideoPreview({
           </Button>
         </div>
 
-        <div className="text-[11px] font-mono text-text-secondary">
+        <div className="text-[11px] font-medium tabular-nums text-text-secondary">
           {aspectRatio}
           {activeAsset ? ` · ${activeAsset.width}×${activeAsset.height}` : ''}
         </div>

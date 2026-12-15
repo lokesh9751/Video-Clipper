@@ -11,6 +11,7 @@ export const EXPORT_QUEUE_NAME = 'video-exports';
 export const EXPORT_CANCEL_CHANNEL = 'clipper:export:cancel';
 
 const UPLOADS_DIR = path.resolve(import.meta.dirname, '../../uploads');
+const OVERLAYS_ROOT = path.join(UPLOADS_DIR, 'export-overlays');
 const EXPORTS_DIR = path.resolve(import.meta.dirname, '../../exports');
 fs.mkdirSync(EXPORTS_DIR, { recursive: true });
 
@@ -90,13 +91,14 @@ export async function enqueueExportJob({ project, exportSettings }) {
     },
   });
 
-  const hasCaptions =
-    Array.isArray(project.captions) &&
-    project.captions.some((c) => String(c?.text || '').trim().length > 0);
-
   const mergedSettings = {
     ...plan.settings,
-    burnCaptions: Boolean(exportSettings?.burnCaptions) && hasCaptions,
+    ...(exportSettings && typeof exportSettings === 'object'
+      ? exportSettings
+      : {}),
+    overlayId: exportSettings?.overlayId
+      ? path.basename(String(exportSettings.overlayId))
+      : null,
     captionStyle: exportSettings?.captionStyle || 'box',
   };
 
@@ -190,7 +192,6 @@ export async function cancelExportJob(exportId) {
       [exportId]
     );
 
-    // Remove from BullMQ if still waiting in queue
     const bullJob = await exportQueue.getJob(exportId);
     if (bullJob) {
       const state = await bullJob.getState();
@@ -199,9 +200,18 @@ export async function cancelExportJob(exportId) {
       }
     }
 
-    // Signal active worker to kill running FFmpeg process
     await redisPub.publish(EXPORT_CANCEL_CHANNEL, exportId);
     await fsp.unlink(existing.outputPath).catch(() => {});
+
+    if (existing.settings?.overlayId) {
+      const safeOverlayId = path.basename(String(existing.settings.overlayId));
+      await fsp
+        .rm(path.join(OVERLAYS_ROOT, safeOverlayId), {
+          recursive: true,
+          force: true,
+        })
+        .catch(() => {});
+    }
   }
 
   return getExportJob(exportId);

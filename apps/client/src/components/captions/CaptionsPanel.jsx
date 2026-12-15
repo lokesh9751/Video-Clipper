@@ -10,6 +10,7 @@ import {
   Mic,
   Plus,
   RefreshCw,
+  Scissors,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -21,7 +22,10 @@ import {
   downloadSrtFile,
   mapTranscriptsToTimeline,
 } from '@/utils/captions';
-import { getCaptionWords } from '@/utils/captionStyles';
+import {
+  chunkCaptionsByMaxWords,
+  getCaptionWords,
+} from '@/utils/captionStyles';
 import { formatDuration } from '@/utils/formatters';
 
 const MODEL_OPTIONS = [
@@ -39,6 +43,13 @@ const LANGUAGE_OPTIONS = [
   { value: 'de', label: 'German' },
 ];
 
+const CHUNK_OPTIONS = [
+  { value: 3, label: '3 words (Fast)' },
+  { value: 4, label: '4 words (Shorts)' },
+  { value: 6, label: '6 words (Medium)' },
+  { value: 0, label: 'Full line' },
+];
+
 export function CaptionsPanel({
   project,
   timelineTime,
@@ -54,6 +65,7 @@ export function CaptionsPanel({
 }) {
   const [modelSize, setModelSize] = useState('base');
   const [language, setLanguage] = useState('');
+  const [wordsPerCaption, setWordsPerCaption] = useState(4);
   const [showSettings, setShowSettings] = useState(false);
   const [expandedWordsId, setExpandedWordsId] = useState(null);
   const [isTranscribing, setIsTranscribing] = useState(false);
@@ -68,7 +80,9 @@ export function CaptionsPanel({
 
   const handleGenerate = async ({ force = false } = {}) => {
     if (clips.length === 0) {
-      setError('Add at least one clip to the timeline before generating captions.');
+      setError(
+        'Add at least one clip to the timeline before generating captions.'
+      );
       return;
     }
 
@@ -89,6 +103,7 @@ export function CaptionsPanel({
 
     try {
       const transcriptsByAssetId = {};
+      let totalRawSegments = 0;
 
       for (let i = 0; i < audioAssetIds.length; i += 1) {
         const assetId = audioAssetIds[i];
@@ -103,6 +118,9 @@ export function CaptionsPanel({
           force,
         });
         transcriptsByAssetId[assetId] = transcript;
+        totalRawSegments += Array.isArray(transcript?.segments)
+          ? transcript.segments.length
+          : 0;
       }
 
       const mapped = mapTranscriptsToTimeline(
@@ -110,13 +128,23 @@ export function CaptionsPanel({
         project.assets,
         transcriptsByAssetId
       );
+      const chunked = chunkCaptionsByMaxWords(mapped, wordsPerCaption);
 
-      onReplaceCaptions(mapped);
-      setStatusMessage(
-        mapped.length > 0
-          ? `${mapped.length} caption segment${mapped.length === 1 ? '' : 's'} ready.`
-          : 'No speech detected in the selected timeline clips.'
-      );
+      onReplaceCaptions(chunked);
+
+      if (chunked.length > 0) {
+        setStatusMessage(
+          `${chunked.length} caption part${chunked.length === 1 ? '' : 's'} ready.`
+        );
+      } else if (totalRawSegments > 0) {
+        setStatusMessage(
+          `Transcribed ${totalRawSegments} segments, but none fell inside the trimmed clip range.`
+        );
+      } else {
+        setStatusMessage(
+          'No speech detected in this clip. Try setting Language to English or Model to Small.'
+        );
+      }
     } catch (err) {
       setError(
         err.message ||
@@ -128,7 +156,12 @@ export function CaptionsPanel({
     }
   };
 
-  // Edit a single real-time highlighted word's text or timing without breaking Voice Sync
+  const handleSplitExisting = () => {
+    if (captions.length === 0 || wordsPerCaption <= 0) return;
+    const chunked = chunkCaptionsByMaxWords(captions, wordsPerCaption);
+    onReplaceCaptions(chunked);
+  };
+
   const handleEditWord = (cap, wordIdx, patch) => {
     const baseWords = getCaptionWords(cap);
     const nextWords = baseWords.map((w, idx) =>
@@ -158,7 +191,10 @@ export function CaptionsPanel({
     const baseWords = getCaptionWords(cap);
     const last = baseWords[baseWords.length - 1];
     const wStart = last ? Number(last.end) : Number(cap.start);
-    const wEnd = Math.min(Number(cap.end), Math.round((wStart + 0.3) * 100) / 100);
+    const wEnd = Math.min(
+      Number(cap.end),
+      Math.round((wStart + 0.3) * 100) / 100
+    );
     const nextWords = [
       ...baseWords,
       { word: 'word', start: wStart, end: Math.max(wStart + 0.05, wEnd) },
@@ -216,10 +252,44 @@ export function CaptionsPanel({
           </Button>
         </div>
 
+        {/* Chunk Size Bar (Parts per caption + 1-click Split existing) */}
+        <div className="flex items-center gap-1.5">
+          <label className="flex-1 flex items-center gap-1.5 text-[11px] text-text-secondary">
+            <span className="shrink-0">Parts</span>
+            <select
+              value={wordsPerCaption}
+              disabled={isTranscribing}
+              onChange={(e) => setWordsPerCaption(Number(e.target.value))}
+              className="flex-1 h-7 px-2 rounded-lg bg-elevated border border-border-default text-[11px] font-medium text-text-primary disabled:opacity-50"
+            >
+              {CHUNK_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          {captions.length > 0 && wordsPerCaption > 0 && (
+            <Button
+              variant="secondary"
+              size="compact"
+              disabled={isTranscribing}
+              onClick={handleSplitExisting}
+              title={`Split existing captions into ${wordsPerCaption}-word parts`}
+            >
+              <Scissors size={11} />
+              Split
+            </Button>
+          )}
+        </div>
+
         {showSettings && (
           <div className="grid grid-cols-2 gap-2 p-2 rounded-xl bg-canvas border border-border-subtle">
             <label className="flex flex-col gap-1">
-              <span className="text-[11px] text-text-muted">Model</span>
+              <span className="text-[11px] font-medium text-text-secondary">
+                Model
+              </span>
               <select
                 value={modelSize}
                 disabled={isTranscribing}
@@ -235,7 +305,9 @@ export function CaptionsPanel({
             </label>
 
             <label className="flex flex-col gap-1">
-              <span className="text-[11px] text-text-muted">Language</span>
+              <span className="text-[11px] font-medium text-text-secondary">
+                Language
+              </span>
               <select
                 value={language}
                 disabled={isTranscribing}
@@ -281,7 +353,7 @@ export function CaptionsPanel({
           <div className="flex items-center gap-1.5">
             <span className="text-[11px] text-text-muted tabular-nums">
               {captions.length > 0
-                ? `${captions.length} lines`
+                ? `${captions.length} parts`
                 : `${modelSize} · ${activeLangLabel}`}
             </span>
             <Button
@@ -301,6 +373,12 @@ export function CaptionsPanel({
           <div className="rounded-xl bg-canvas border border-border-subtle px-2.5 py-2 text-[11px] text-text-secondary flex items-center gap-2">
             <Loader2 size={13} className="animate-spin text-white shrink-0" />
             <span className="truncate text-text-primary">{statusMessage}</span>
+          </div>
+        )}
+
+        {!isTranscribing && statusMessage && !error && (
+          <div className="rounded-xl bg-canvas border border-border-subtle px-2.5 py-1.5 text-[11px] text-text-secondary leading-snug">
+            {statusMessage}
           </div>
         )}
 
@@ -326,7 +404,7 @@ export function CaptionsPanel({
               No captions yet
             </p>
             <p className="text-[11px] text-text-secondary max-w-[230px]">
-              Click Auto-Transcribe to generate captions, then edit lines or individual real-time words.
+              Click Auto-Transcribe to generate short punchy caption parts, then edit lines or individual real-time words.
             </p>
           </div>
         ) : (
@@ -356,7 +434,7 @@ export function CaptionsPanel({
                   className="flex items-center justify-between gap-1.5"
                   onClick={(e) => e.stopPropagation()}
                 >
-                  <div className="flex items-center gap-1 text-[10px] font-mono text-text-secondary">
+                  <div className="flex items-center gap-1 text-[11px] text-text-secondary tabular-nums">
                     <input
                       type="number"
                       step="0.1"
@@ -369,7 +447,7 @@ export function CaptionsPanel({
                           start: Math.min(nextStart, Math.max(0, cap.end - 0.1)),
                         });
                       }}
-                      className="w-14 h-6 px-1.5 rounded-md bg-elevated border border-border-subtle text-[10px] tabular-nums text-text-primary"
+                      className="w-14 h-6 px-1.5 rounded-md bg-elevated border border-border-subtle text-[11px] tabular-nums text-text-primary"
                     />
                     <span className="text-text-muted">&rarr;</span>
                     <input
@@ -385,7 +463,7 @@ export function CaptionsPanel({
                         );
                         onUpdateCaption(cap.id, { end: nextEnd });
                       }}
-                      className="w-14 h-6 px-1.5 rounded-md bg-elevated border border-border-subtle text-[10px] tabular-nums text-text-primary"
+                      className="w-14 h-6 px-1.5 rounded-md bg-elevated border border-border-subtle text-[11px] tabular-nums text-text-primary"
                     />
                     <span className="text-[10px] text-text-muted ml-0.5">
                       {formatDuration(cap.end - cap.start)}
@@ -437,7 +515,6 @@ export function CaptionsPanel({
                     const nextText = e.target.value;
                     const tokens = nextText.trim().split(/\s+/).filter(Boolean);
                     const prevWords = Array.isArray(cap.words) ? cap.words : [];
-                    // Preserve exact word timestamps when editing spelling with same word count
                     if (
                       prevWords.length > 0 &&
                       prevWords.length === tokens.length
@@ -457,7 +534,6 @@ export function CaptionsPanel({
                   className="w-full resize-none rounded-lg bg-elevated border border-border-subtle focus:border-white/40 focus:outline-none px-2.5 py-1.5 text-[12px] leading-snug text-text-primary"
                 />
 
-                {/* Expandable Real-Time Word Timing & Text Editor */}
                 {isWordsOpen && (
                   <div
                     onClick={(e) => e.stopPropagation()}

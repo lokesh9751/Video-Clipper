@@ -38,7 +38,7 @@ export const CAPTION_SYNC_OPTIONS = [
   {
     key: 'font',
     label: 'Font & Format',
-    description: 'Font family, bold, italic, underline, case',
+    description: 'Font family, word spacing, bold, italic, underline, case',
   },
   {
     key: 'color',
@@ -54,6 +54,7 @@ const SYNC_GROUP_BY_KEY = {
   boxWidth: 'position',
   fontSize: 'size',
   fontFamily: 'font',
+  wordSpacing: 'font',
   bold: 'font',
   italic: 'font',
   underline: 'font',
@@ -88,7 +89,10 @@ export function resolveCaptionSyncSettings(settings = {}) {
   };
 }
 
-export function splitCaptionPatchBySync(patch = {}, syncSettings = DEFAULT_CAPTION_SYNC) {
+export function splitCaptionPatchBySync(
+  patch = {},
+  syncSettings = DEFAULT_CAPTION_SYNC
+) {
   const globalPatch = {};
   const localPatch = {};
 
@@ -113,6 +117,7 @@ export const CAPTION_TEMPLATES = [
     style: {
       fontFamily: 'Montserrat',
       fontSize: 36,
+      wordSpacing: 0.36,
       color: '#ffffff',
       highlightColor: '#facc15',
       highlightBgEnabled: true,
@@ -136,6 +141,7 @@ export const CAPTION_TEMPLATES = [
     style: {
       fontFamily: 'Plus Jakarta Sans',
       fontSize: 34,
+      wordSpacing: 0.32,
       color: '#ffffff',
       highlightColor: '#facc15',
       highlightBgEnabled: false,
@@ -159,6 +165,7 @@ export const CAPTION_TEMPLATES = [
     style: {
       fontFamily: 'Montserrat',
       fontSize: 38,
+      wordSpacing: 0.34,
       color: '#facc15',
       highlightColor: '#4ade80',
       highlightBgEnabled: false,
@@ -182,6 +189,7 @@ export const CAPTION_TEMPLATES = [
     style: {
       fontFamily: 'Inter',
       fontSize: 28,
+      wordSpacing: 0.28,
       color: '#ffffff',
       highlightColor: '#38bdf8',
       highlightBgEnabled: false,
@@ -205,6 +213,7 @@ export const CAPTION_TEMPLATES = [
     style: {
       fontFamily: 'Oswald',
       fontSize: 40,
+      wordSpacing: 0.34,
       color: '#4ade80',
       highlightColor: '#facc15',
       highlightBgEnabled: false,
@@ -228,6 +237,7 @@ export const CAPTION_TEMPLATES = [
     style: {
       fontFamily: 'Playfair Display',
       fontSize: 32,
+      wordSpacing: 0.28,
       color: '#fafafa',
       highlightColor: '#facc15',
       highlightBgEnabled: false,
@@ -304,16 +314,21 @@ export function resolveEffectiveCaptionTheme(settings = {}, caption = null) {
   };
 }
 
-// Strictly proportional CSS sizing (no artificial 10px floor) so Preview matches Export 1:1
 export function buildTextCssStyle(theme, scale = 1) {
-  const px = Math.max(4, Number(((Number(theme.fontSize) || 32) * scale).toFixed(2)));
+  const px = Math.max(
+    4,
+    Number(((Number(theme.fontSize) || 32) * scale).toFixed(2))
+  );
   const padX = Math.max(2, Number((14 * scale).toFixed(1)));
   const padY = Math.max(1, Number((6 * scale).toFixed(1)));
   const radius = Math.max(2, Number((8 * scale).toFixed(1)));
+  const ws = Number(theme.wordSpacing ?? 0.36);
+  const extraWordSpacing = Math.max(-0.08, ws - 0.25);
 
   return {
     fontFamily: getFontCss(theme.fontFamily),
     fontSize: `${px}px`,
+    wordSpacing: `${extraWordSpacing.toFixed(2)}em`,
     color: theme.color || '#ffffff',
     fontWeight: theme.bold ? 800 : 500,
     fontStyle: theme.italic ? 'italic' : 'normal',
@@ -385,4 +400,96 @@ export function getCaptionWords(caption) {
       end: Math.round(wEnd * 1000) / 1000,
     };
   });
+}
+
+/**
+ * Splits long multi-sentence captions into short punchy parts (e.g. 3–6 words)
+ * while preserving exact word-level timestamps for Voice Sync.
+ */
+export function chunkCaptionsByMaxWords(captions = [], maxWords = 4) {
+  const limit = Number(maxWords) || 0;
+  if (limit <= 0 || !Array.isArray(captions) || captions.length === 0) {
+    return captions;
+  }
+
+  const round3 = (n) => Math.round(Number(n || 0) * 1000) / 1000;
+  const out = [];
+  let seq = 1;
+
+  for (const cap of captions) {
+    const words = getCaptionWords(cap);
+    if (words.length <= limit) {
+      out.push(cap);
+      continue;
+    }
+
+    const groups = [];
+    let current = [];
+
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i];
+      current.push(w);
+
+      const endsSentence = /[.!?]$/.test(w.word);
+      const endsClause = /[,;:]$/.test(w.word);
+      const remaining = words.length - 1 - i;
+
+      const hitLimit = current.length >= limit;
+      const naturalBreak =
+        (endsSentence && current.length >= 2) ||
+        (endsClause && current.length >= Math.max(2, limit - 1));
+
+      // Avoid leaving a single-word orphan at the end if we can fold it in cleanly
+      if ((hitLimit || naturalBreak) && !(remaining === 1 && current.length <= limit)) {
+        groups.push(current);
+        current = [];
+      }
+    }
+
+    if (current.length > 0) {
+      groups.push(current);
+    }
+
+    const capStart = Number(cap.start ?? 0);
+    const capEnd = Math.max(capStart + 0.05, Number(cap.end ?? capStart + 0.5));
+
+    groups.forEach((grp, idx) => {
+      const isFirst = idx === 0;
+      const isLast = idx === groups.length - 1;
+      const nextGrp = !isLast ? groups[idx + 1] : null;
+
+      const partStart = isFirst ? capStart : Number(grp[0].start ?? capStart);
+      let partEnd = isLast
+        ? capEnd
+        : Number(grp[grp.length - 1].end ?? partStart + 0.2);
+
+      // Bridge tiny gaps between parts of the same spoken sentence so captions don't blink
+      if (nextGrp) {
+        const nextStart = Number(nextGrp[0].start ?? partEnd);
+        if (nextStart >= partEnd && nextStart - partEnd < 0.14) {
+          partEnd = nextStart;
+        } else if (partEnd > nextStart) {
+          partEnd = nextStart;
+        }
+      }
+
+      const safeStart = round3(Math.max(capStart, partStart));
+      const safeEnd = round3(Math.max(safeStart + 0.08, Math.min(capEnd, partEnd)));
+
+      out.push({
+        ...cap,
+        id: `${cap.id}_p${seq++}`,
+        start: safeStart,
+        end: safeEnd,
+        text: grp.map((w) => w.word).join(' '),
+        words: grp.map((w) => ({
+          word: w.word,
+          start: round3(Math.max(safeStart, Math.min(safeEnd, w.start))),
+          end: round3(Math.max(safeStart, Math.min(safeEnd, w.end))),
+        })),
+      });
+    });
+  }
+
+  return out.sort((a, b) => Number(a.start) - Number(b.start));
 }

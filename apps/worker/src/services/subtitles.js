@@ -72,18 +72,18 @@ function escapeAssText(raw, uppercase = false) {
     .replace(/\r?\n/g, '\\N');
 }
 
-// Map browser Google Fonts to crisp pre-installed Windows fonts with exact CSS cap-height calibration
+// Accurate Windows font advance-width calibration (prevents words colliding in Arial Black)
 function resolveSystemFontMetrics(fontFamily, bold) {
   const id = String(fontFamily || 'Montserrat');
   if (id === 'Oswald') {
-    return { assFont: 'Impact', assBold: 0, sizeMult: 1.18, widthScale: 0.78 };
+    return { assFont: 'Impact', assBold: 0, sizeMult: 1.18, widthScale: 0.72 };
   }
   if (id === 'Playfair Display') {
     return {
       assFont: 'Georgia',
       assBold: bold ? -1 : 0,
       sizeMult: 1.16,
-      widthScale: 0.90,
+      widthScale: 0.88,
     };
   }
   if (id === 'JetBrains Mono') {
@@ -91,15 +91,14 @@ function resolveSystemFontMetrics(fontFamily, bold) {
       assFont: 'Consolas',
       assBold: bold ? -1 : 0,
       sizeMult: 1.14,
-      widthScale: 0.92,
+      widthScale: 0.86,
     };
   }
   if (bold) {
-    // Arial Black (native 900 weight) matches Montserrat / Plus Jakarta Sans 800 ExtraBold
     return {
       assFont: 'Arial Black',
       assBold: 0,
-      sizeMult: 1.34,
+      sizeMult: 1.32,
       widthScale: 1.0,
     };
   }
@@ -107,19 +106,21 @@ function resolveSystemFontMetrics(fontFamily, bold) {
     assFont: 'Segoe UI',
     assBold: 0,
     sizeMult: 1.18,
-    widthScale: 0.86,
+    widthScale: 0.80,
   };
 }
 
+// True Arial Black glyph advance ratios relative to ASS Fontsize
 function estimateCharFactor(ch, isUpper) {
-  if (ch === ' ') return 0.25;
-  if ('Iil1.,!|:;\'`'.includes(ch)) return 0.27;
-  if ('JLFTtrfj()-[]"/'.includes(ch)) return 0.44;
-  if ('MWmw@%'.includes(ch)) return 0.70;
+  if (ch === ' ') return 0.34;
+  if ('Iil1.,!|:;\'`'.includes(ch)) return 0.36;
+  if ('JLFTtrfj()-[]"/'.includes(ch)) return 0.60;
+  if ('MWmw@%'.includes(ch)) return 0.96;
+  if ('GOQD'.includes(ch)) return 0.80;
   if (isUpper || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
-    return 0.525;
+    return 0.72;
   }
-  return 0.45;
+  return 0.60;
 }
 
 function measureWordWidthPx(str, assFontSize, widthScale = 1.0, uppercase = false) {
@@ -131,11 +132,24 @@ function measureWordWidthPx(str, assFontSize, widthScale = 1.0, uppercase = fals
   return sum * assFontSize * widthScale;
 }
 
-function wrapWordsIntoLines(words, maxTextWidthPx, assFontSize, widthScale, uppercase) {
+function resolveWordSpacePx(assFontSize, widthScale, wordSpacing = 0.36) {
+  const ws = clamp(Number(wordSpacing ?? 0.36), 0.14, 1.2);
+  // Generous baseline so even when active word pops 110%, adjacent words never touch
+  return Math.max(assFontSize * 0.26, assFontSize * (ws * 1.18) * widthScale);
+}
+
+function wrapWordsIntoLines(
+  words,
+  maxTextWidthPx,
+  assFontSize,
+  widthScale,
+  uppercase,
+  wordSpacing = 0.36
+) {
   const lines = [];
   let current = [];
   let currentWidth = 0;
-  const spaceW = assFontSize * 0.27 * widthScale;
+  const spaceW = resolveWordSpacePx(assFontSize, widthScale, wordSpacing);
 
   words.forEach((item, idx) => {
     const wordText = String(item.word || '').trim();
@@ -159,7 +173,14 @@ function wrapWordsIntoLines(words, maxTextWidthPx, assFontSize, widthScale, uppe
   return lines;
 }
 
-function wrapPlainTextToLines(rawText, maxTextWidthPx, assFontSize, widthScale, uppercase) {
+function wrapPlainTextToLines(
+  rawText,
+  maxTextWidthPx,
+  assFontSize,
+  widthScale,
+  uppercase,
+  wordSpacing = 0.36
+) {
   const paragraphs = String(rawText || '')
     .trim()
     .split(/\r?\n/);
@@ -173,13 +194,11 @@ function wrapPlainTextToLines(rawText, maxTextWidthPx, assFontSize, widthScale, 
       maxTextWidthPx,
       assFontSize,
       widthScale,
-      uppercase
+      uppercase,
+      wordSpacing
     );
     for (const line of wrapped) {
-      result.push({
-        text: line.items.map((x) => x.word).join(' '),
-        widthPx: line.widthPx,
-      });
+      result.push(line);
     }
   }
 
@@ -217,6 +236,7 @@ function resolveBaseCaptionStyle(captionStyle = 'box', theme = null) {
     karaoke: {
       fontFamily: 'Montserrat',
       fontSize: 36,
+      wordSpacing: 0.36,
       color: '#ffffff',
       highlightColor: '#facc15',
       wordHighlight: true,
@@ -234,6 +254,7 @@ function resolveBaseCaptionStyle(captionStyle = 'box', theme = null) {
     box: {
       fontFamily: 'Plus Jakarta Sans',
       fontSize: 34,
+      wordSpacing: 0.32,
       color: '#ffffff',
       highlightColor: '#facc15',
       wordHighlight: false,
@@ -251,6 +272,7 @@ function resolveBaseCaptionStyle(captionStyle = 'box', theme = null) {
     outline: {
       fontFamily: 'Montserrat',
       fontSize: 38,
+      wordSpacing: 0.34,
       color: '#facc15',
       highlightColor: '#4ade80',
       wordHighlight: false,
@@ -268,6 +290,7 @@ function resolveBaseCaptionStyle(captionStyle = 'box', theme = null) {
     minimal: {
       fontFamily: 'Inter',
       fontSize: 28,
+      wordSpacing: 0.28,
       color: '#ffffff',
       highlightColor: '#38bdf8',
       wordHighlight: false,
@@ -340,10 +363,10 @@ function buildAssTextStyleLine(name, cfg, { scale }) {
   const backColor = hexToAssColor('#000000', 55);
   const needsStroke = cfg.outline || !cfg.bgEnabled;
   const outlineWidth = needsStroke
-    ? Math.max(2, Number((2.6 * scale).toFixed(1)))
+    ? Math.max(2, Number((2.5 * scale).toFixed(1)))
     : 0;
   const shadow = needsStroke
-    ? Math.max(1, Number((1.6 * scale).toFixed(1)))
+    ? Math.max(1, Number((1.5 * scale).toFixed(1)))
     : 0;
 
   return {
@@ -474,16 +497,19 @@ export async function writeTempAssFile(
       styleLines.push(styleInfo.line);
     }
 
-    const { cssPx, assFontSize, widthScale } = styleInfo;
+    const { assFontSize, widthScale } = styleInfo;
     const boxWidthPct = clamp(Number(effCfg.boxWidth ?? 86), 24, 94);
-    const padX = Math.max(12, Math.round(16 * scale));
-    const padY = Math.max(8, Math.round(10 * scale));
+    const wordSpacing = Number(effCfg.wordSpacing ?? 0.36);
+
+    // Line height & padding derived directly from assFontSize so text never spills outside the card
+    const lineHeightPx = Math.round(assFontSize * 1.08);
+    const padX = Math.max(16, Math.round(assFontSize * 0.42));
+    const padY = Math.max(12, Math.round(assFontSize * 0.32));
     const maxBoxW = Math.round((boxWidthPct / 100) * width);
     const maxTextW = Math.max(100, maxBoxW - padX * 2);
 
     const effBaseInline = hexToAssInlineColor(effCfg.color || '#ffffff');
     const effHlInline = hexToAssInlineColor(effCfg.highlightColor || '#facc15');
-    const lineHeightPx = Math.round(cssPx * 1.24);
 
     if (effCfg.wordHighlight) {
       const words = getCaptionWordsForExport(cap);
@@ -493,7 +519,8 @@ export async function writeTempAssFile(
           maxTextW,
           assFontSize,
           widthScale,
-          Boolean(effCfg.uppercase)
+          Boolean(effCfg.uppercase),
+          wordSpacing
         );
         const longestLinePx = Math.max(
           assFontSize * 2,
@@ -526,7 +553,6 @@ export async function writeTempAssFile(
           });
         }
 
-        // Compute non-overlapping spoken window [wStart, wEnd] per word
         const windows = [];
         let cursorStart = start;
         for (let i = 0; i < words.length; i++) {
@@ -540,8 +566,6 @@ export async function writeTempAssFile(
           cursorStart = Math.max(wStart, wEnd);
         }
 
-        // Emit EVERY word at its locked (wx, wy) center:
-        // Active word smoothly pops 100% -> 112% on Layer 2 without moving any neighbor word!
         const totalTextH = wrappedLines.length * lineHeightPx;
         const topTextY = cy - totalTextH / 2;
 
@@ -559,26 +583,23 @@ export async function writeTempAssFile(
 
             const { wStart, wEnd } = win;
 
-            // Phase 1: Before spoken (dimmed 72% white, 100% scale)
             if (wStart > start) {
               eventLines.push(
                 `Dialogue: 1,${formatAssTime(start)},${formatAssTime(wStart)},${styleName},,0,0,0,,{\\an5\\pos(${wx},${lineY})\\1c${effBaseInline}\\1a&H47&}${escaped}`
               );
             }
 
-            // Phase 2: Spoken (Layer 2, bright yellow + smooth 85ms pop 100% -> 112%)
             if (wEnd > wStart) {
-              const popMs = Math.min(85, Math.max(25, Math.round((wEnd - wStart) * 550)));
+              const popMs = Math.min(80, Math.max(25, Math.round((wEnd - wStart) * 500)));
               eventLines.push(
-                `Dialogue: 2,${formatAssTime(wStart)},${formatAssTime(wEnd)},${styleName},,0,0,0,,{\\an5\\pos(${wx},${lineY})\\1c${effHlInline}\\1a&H00&\\fscx100\\fscy100\\t(0,${popMs},\\fscx112\\fscy112)}${escaped}`
+                `Dialogue: 2,${formatAssTime(wStart)},${formatAssTime(wEnd)},${styleName},,0,0,0,,{\\an5\\pos(${wx},${lineY})\\1c${effHlInline}\\1a&H00&\\fscx100\\fscy100\\t(0,${popMs},\\fscx110\\fscy110)}${escaped}`
               );
             }
 
-            // Phase 3: After spoken (crisp 92% white + smooth 75ms ease-back 112% -> 100%)
             if (end > wEnd) {
-              const settleMs = Math.min(75, Math.max(25, Math.round((end - wEnd) * 500)));
+              const settleMs = Math.min(70, Math.max(25, Math.round((end - wEnd) * 450)));
               eventLines.push(
-                `Dialogue: 1,${formatAssTime(wEnd)},${formatAssTime(end)},${styleName},,0,0,0,,{\\an5\\pos(${wx},${lineY})\\1c${effBaseInline}\\1a&H14&\\fscx112\\fscy112\\t(0,${settleMs},\\fscx100\\fscy100)}${escaped}`
+                `Dialogue: 1,${formatAssTime(wEnd)},${formatAssTime(end)},${styleName},,0,0,0,,{\\an5\\pos(${wx},${lineY})\\1c${effBaseInline}\\1a&H14&\\fscx110\\fscy110\\t(0,${settleMs},\\fscx100\\fscy100)}${escaped}`
               );
             }
           });
@@ -588,13 +609,14 @@ export async function writeTempAssFile(
       }
     }
 
-    // Standard (non-Voice-Sync) caption
+    // Standard caption with exact wordSpacing & uniform rounded card
     const wrappedPlain = wrapPlainTextToLines(
       cap?.text,
       maxTextW,
       assFontSize,
       widthScale,
-      Boolean(effCfg.uppercase)
+      Boolean(effCfg.uppercase),
+      wordSpacing
     );
     if (wrappedPlain.length === 0) return;
 
@@ -627,16 +649,25 @@ export async function writeTempAssFile(
       });
     }
 
-    const joinedText = wrappedPlain
-      .map((l) => escapeAssText(l.text, Boolean(effCfg.uppercase)))
-      .join('\\N');
+    const totalTextH = wrappedPlain.length * lineHeightPx;
+    const topTextY = cy - totalTextH / 2;
 
-    eventLines.push(
-      `Dialogue: 1,${formatAssTime(start)},${formatAssTime(end)},${styleName},,0,0,0,,{\\an5\\pos(${cx},${cy})}${joinedText}`
-    );
+    wrappedPlain.forEach((lineObj, lineIdx) => {
+      const lineY = Math.round(topTextY + (lineIdx + 0.5) * lineHeightPx);
+      let cursorX = cx - lineObj.widthPx / 2;
+
+      lineObj.items.forEach((item) => {
+        const wx = Math.round(cursorX + item.widthPx / 2);
+        cursorX += item.widthPx + lineObj.spaceW;
+        const escaped = escapeAssText(item.word, Boolean(effCfg.uppercase));
+        eventLines.push(
+          `Dialogue: 1,${formatAssTime(start)},${formatAssTime(end)},${styleName},,0,0,0,,{\\an5\\pos(${wx},${lineY})}${escaped}`
+        );
+      });
+    });
   });
 
-  // Custom Text Overlays (Layer 3 = rounded box, Layer 4 = crisp text)
+  // Custom Text Overlays
   (textOverlays || []).forEach((ov, idx) => {
     const start = quantizeCs(ov?.start ?? 0);
     const end = quantizeCs(ov?.end ?? 0);
@@ -645,21 +676,23 @@ export async function writeTempAssFile(
     const styleName = `Overlay_${idx}`;
     const info = buildAssTextStyleLine(styleName, ov, { scale });
     styleLines.push(info.line);
-    const { cssPx, assFontSize, widthScale } = info;
+    const { assFontSize, widthScale } = info;
 
     const boxWidthPct = clamp(Number(ov.boxWidth ?? 84), 22, 94);
-    const padX = Math.max(10, Math.round(14 * scale));
-    const padY = Math.max(6, Math.round(8 * scale));
+    const wordSpacing = Number(ov.wordSpacing ?? 0.32);
+    const lineHeightPx = Math.round(assFontSize * 1.08);
+    const padX = Math.max(12, Math.round(assFontSize * 0.38));
+    const padY = Math.max(8, Math.round(assFontSize * 0.28));
     const maxBoxW = Math.round((boxWidthPct / 100) * width);
     const maxTextW = Math.max(80, maxBoxW - padX * 2);
-    const lineHeightPx = Math.round(cssPx * 1.24);
 
     const wrappedPlain = wrapPlainTextToLines(
       ov.text,
       maxTextW,
       assFontSize,
       widthScale,
-      Boolean(ov.uppercase)
+      Boolean(ov.uppercase),
+      wordSpacing
     );
     if (wrappedPlain.length === 0) return;
 
@@ -693,13 +726,22 @@ export async function writeTempAssFile(
       });
     }
 
-    const joinedText = wrappedPlain
-      .map((l) => escapeAssText(l.text, Boolean(ov.uppercase)))
-      .join('\\N');
+    const totalTextH = wrappedPlain.length * lineHeightPx;
+    const topTextY = cy - totalTextH / 2;
 
-    eventLines.push(
-      `Dialogue: 4,${formatAssTime(start)},${formatAssTime(end)},${styleName},,0,0,0,,{\\an5\\pos(${cx},${cy})}${joinedText}`
-    );
+    wrappedPlain.forEach((lineObj, lineIdx) => {
+      const lineY = Math.round(topTextY + (lineIdx + 0.5) * lineHeightPx);
+      let cursorX = cx - lineObj.widthPx / 2;
+
+      lineObj.items.forEach((item) => {
+        const wx = Math.round(cursorX + item.widthPx / 2);
+        cursorX += item.widthPx + lineObj.spaceW;
+        const escaped = escapeAssText(item.word, Boolean(ov.uppercase));
+        eventLines.push(
+          `Dialogue: 4,${formatAssTime(start)},${formatAssTime(end)},${styleName},,0,0,0,,{\\an5\\pos(${wx},${lineY})}${escaped}`
+        );
+      });
+    });
   });
 
   const assContent = [

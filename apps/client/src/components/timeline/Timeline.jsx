@@ -1,13 +1,18 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
+  ArrowLeft,
+  ArrowRight,
   Captions,
   Crop,
+  Eye,
+  EyeOff,
   Film,
   Magnet,
   MousePointer2,
   RotateCcw,
   ScanFace,
   Scissors,
+  SlidersHorizontal,
   Trash2,
   Type,
   Volume2,
@@ -19,6 +24,12 @@ import { getClipDuration } from '@clipper/editor-core';
 import { Button } from '@/components/common/Button';
 import { DEFAULT_CROP } from '@/components/crop/CropModal';
 import { formatDuration } from '@/utils/formatters';
+import {
+  AUDIO_COMPRESSOR_PRESETS,
+  DEFAULT_AUDIO_COMPRESSOR,
+  getCompressorPreset,
+  resolveAudioCompressor,
+} from '@/utils/audioCompressor';
 
 const BASE_PX_PER_SEC = 56;
 const SNAP_INCREMENT = 0.25;
@@ -50,6 +61,7 @@ export function Timeline({
   selectedAudioClipId = null,
   selectedCaptionId,
   selectedOverlayId = null,
+  showCaptions = true,
   activeTool,
   snapEnabled,
   zoom,
@@ -69,7 +81,14 @@ export function Timeline({
   onOpenCropModal,
   onOpenFacecamModal,
   onSelectLinkedAudio,
+  onToggleShowCaptions,
+  onResetTimeline,
+  onClearTrack,
+  onToggleMuteTrack,
+  onResetTrackEffects,
   onSplitAtTime,
+  onSplitLeftAtTime,
+  onSplitRightAtTime,
   onSplitVideoClip,
   onSplitAudioClip,
   onSplitCaption,
@@ -80,6 +99,31 @@ export function Timeline({
 }) {
   const trackAreaRef = useRef(null);
   const [dragSection, setDragSection] = useState(null);
+  const [showCompDetails, setShowCompDetails] = useState(false);
+  const [trackMenu, setTrackMenu] = useState(null);
+  const [confirmReset, setConfirmReset] = useState(false);
+
+  useEffect(() => {
+    if (!trackMenu) return undefined;
+    const close = () => setTrackMenu(null);
+    const onKey = (e) => {
+      if (e.key === 'Escape') setTrackMenu(null);
+    };
+    window.addEventListener('pointerdown', close);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('resize', close);
+    return () => {
+      window.removeEventListener('pointerdown', close);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', close);
+    };
+  }, [trackMenu]);
+
+  useEffect(() => {
+    if (!confirmReset) return undefined;
+    const timer = window.setTimeout(() => setConfirmReset(false), 3000);
+    return () => window.clearTimeout(timer);
+  }, [confirmReset]);
 
   const clips = Array.isArray(project.clips) ? project.clips : [];
   const audioClips = Array.isArray(project.audioClips)
@@ -161,6 +205,17 @@ export function Timeline({
     return Math.max(0, Math.min(timelineSpan, x / pxPerSec));
   };
 
+  const openTrackContextMenu = (e, section, laneIdx) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setTrackMenu({
+      section,
+      laneIdx,
+      x: e.clientX,
+      y: e.clientY,
+    });
+  };
+
   const handleRulerPointerDown = (e) => {
     e.preventDefault();
     onSeek(snapTime(clientXToTime(e.clientX)));
@@ -177,6 +232,7 @@ export function Timeline({
   };
 
   const handleVideoClipPointerDown = (e, clip) => {
+    if (e.button === 2) return;
     e.stopPropagation();
 
     if (activeTool === 'split') {
@@ -222,6 +278,7 @@ export function Timeline({
   };
 
   const handleClipTrimPointerDown = (e, clip, edge) => {
+    if (e.button === 2) return;
     e.stopPropagation();
     e.preventDefault();
     onSelectClip(clip.id);
@@ -260,6 +317,7 @@ export function Timeline({
   };
 
   const handleAudioPointerDown = (e, ac, mode = 'move') => {
+    if (e.button === 2) return;
     e.stopPropagation();
     e.preventDefault();
 
@@ -342,6 +400,7 @@ export function Timeline({
   };
 
   const handleTextItemPointerDown = (e, item, mode) => {
+    if (e.button === 2) return;
     e.stopPropagation();
     e.preventDefault();
 
@@ -451,7 +510,11 @@ export function Timeline({
     ? isSelectedFacecam
       ? selectedVideoClip
       : clips.find(
-          (c) => c.role === 'facecam' && c.sourceClipId === selectedVideoClip.id
+          (c) =>
+            c.role === 'facecam' &&
+            (c.sourceClipId === selectedVideoClip.id ||
+              (selectedVideoClip.facecamGroupId &&
+                c.facecamGroupId === selectedVideoClip.facecamGroupId))
         ) || null
     : null;
 
@@ -464,10 +527,267 @@ export function Timeline({
 
   const selectedAudioClip =
     audioClips.find((a) => a.id === selectedAudioClipId) || null;
+  const activeSelectedComp = selectedAudioClip
+    ? resolveAudioCompressor(selectedAudioClip.compressor)
+    : DEFAULT_AUDIO_COMPRESSOR;
 
   const vLanes = Array.from({ length: vLaneCount }, (_, i) => i);
   const aLanes = Array.from({ length: aLaneCount }, (_, i) => i);
   const tLanes = Array.from({ length: tLaneCount }, (_, i) => i);
+
+  // Context Menu Computed Details
+  const renderTrackContextMenu = () => {
+    if (!trackMenu) return null;
+
+    const { section, laneIdx, x, y } = trackMenu;
+    const menuWidth = 232;
+    const estHeight = 230;
+    const openUpward = y + estHeight > window.innerHeight - 12;
+    const menuStyle = openUpward
+      ? {
+          left: `${Math.max(8, Math.min(x, window.innerWidth - menuWidth - 8))}px`,
+          bottom: `${Math.max(12, window.innerHeight - y)}px`,
+          width: `${menuWidth}px`,
+        }
+      : {
+          left: `${Math.max(8, Math.min(x, window.innerWidth - menuWidth - 8))}px`,
+          top: `${Math.max(8, y)}px`,
+          width: `${menuWidth}px`,
+        };
+
+    const laneVClips =
+      section === 'V'
+        ? clips.filter((c) => (Number(c.trackIndex) || 0) === laneIdx)
+        : [];
+    const laneAClips =
+      section === 'A'
+        ? audioClips.filter((a) => (Number(a.trackIndex) || 0) === laneIdx)
+        : [];
+    const laneTCaptions =
+      section === 'T'
+        ? captions.filter((c) => (Number(c.trackIndex) || 0) === laneIdx)
+        : [];
+    const laneTOverlays =
+      section === 'T'
+        ? textOverlays.filter((o) => (Number(o.trackIndex) || 0) === laneIdx)
+        : [];
+
+    const vHasFacecam = laneVClips.some((c) => c.role === 'facecam');
+    const vHasCrop = laneVClips.some((c) => c.crop?.mode === 'manual');
+    const vLaneIds = new Set(laneVClips.map((c) => c.id));
+    const vLinkedAudio = audioClips.filter(
+      (a) => a.linkedClipId && vLaneIds.has(a.linkedClipId)
+    );
+    const vAllMuted =
+      vLinkedAudio.length > 0
+        ? vLinkedAudio.every((a) => Boolean(a.muted))
+        : laneVClips.length > 0 && laneVClips.every((c) => Boolean(c.muted));
+
+    const aAllMuted =
+      laneAClips.length > 0 && laneAClips.every((a) => Boolean(a.muted));
+
+    const trackTitle =
+      section === 'V'
+        ? vHasFacecam
+          ? `Video Track V${laneIdx + 1} (Facecam)`
+          : `Video Track V${laneIdx + 1}`
+        : section === 'A'
+          ? `Audio Track A${laneIdx + 1}`
+          : `Text & Captions T${laneIdx + 1}`;
+
+    const itemCount =
+      section === 'V'
+        ? laneVClips.length
+        : section === 'A'
+          ? laneAClips.length
+          : laneTCaptions.length + laneTOverlays.length;
+
+    const runAction = (fn) => {
+      setTrackMenu(null);
+      fn?.();
+    };
+
+    return (
+      <div
+        role="menu"
+        style={menuStyle}
+        onPointerDown={(e) => e.stopPropagation()}
+        onContextMenu={(e) => e.preventDefault()}
+        className="fixed z-50 rounded-xl bg-[#141418]/98 backdrop-blur-md border border-white/15 shadow-[0_18px_48px_rgba(0,0,0,0.85)] py-1.5 text-[12px] text-text-primary overflow-hidden"
+      >
+        {/* Track Header Tooltip Title */}
+        <div className="px-3 py-1.5 border-b border-white/10 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
+            {section === 'V' ? (
+              <Film size={12} className="text-white/80 shrink-0" />
+            ) : section === 'A' ? (
+              <Volume2 size={12} className="text-emerald-300 shrink-0" />
+            ) : (
+              <Type size={12} className="text-sky-300 shrink-0" />
+            )}
+            <span className="font-display text-[11px] font-semibold text-white truncate">
+              {trackTitle}
+            </span>
+          </div>
+          <span className="text-[10px] font-mono text-text-muted shrink-0">
+            {itemCount} {itemCount === 1 ? 'item' : 'items'}
+          </span>
+        </div>
+
+        {/* Video Track Actions */}
+        {section === 'V' && (
+          <div className="py-1 flex flex-col">
+            {laneVClips.length > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  runAction(() => onToggleMuteTrack?.('V', laneIdx))
+                }
+                className="w-full px-3 py-1.5 text-left hover:bg-white/[0.08] flex items-center gap-2 text-text-primary cursor-pointer"
+              >
+                {vAllMuted ? <Volume2 size={13} /> : <VolumeX size={13} />}
+                <span>{vAllMuted ? 'Unmute Track Audio' : 'Mute Track Audio'}</span>
+              </button>
+            )}
+
+            {vHasCrop && (
+              <button
+                type="button"
+                onClick={() =>
+                  runAction(() => onResetTrackEffects?.('V', laneIdx))
+                }
+                className="w-full px-3 py-1.5 text-left hover:bg-white/[0.08] flex items-center gap-2 text-text-primary cursor-pointer"
+              >
+                <Crop size={13} />
+                <span>Reset Crop on V{laneIdx + 1}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={laneVClips.length === 0}
+              onClick={() =>
+                runAction(() => onClearTrack?.('V', laneIdx, 'all'))
+              }
+              className="w-full px-3 py-1.5 text-left hover:bg-red-500/15 text-red-300 disabled:opacity-40 disabled:pointer-events-none flex items-center gap-2 cursor-pointer"
+            >
+              <Trash2 size={13} />
+              <span>Reset / Clear V{laneIdx + 1}</span>
+            </button>
+          </div>
+        )}
+
+        {/* Audio Track Actions */}
+        {section === 'A' && (
+          <div className="py-1 flex flex-col">
+            <button
+              type="button"
+              disabled={laneAClips.length === 0}
+              onClick={() => runAction(() => onToggleMuteTrack?.('A', laneIdx))}
+              className="w-full px-3 py-1.5 text-left hover:bg-white/[0.08] disabled:opacity-40 disabled:pointer-events-none flex items-center gap-2 text-text-primary cursor-pointer"
+            >
+              {aAllMuted ? (
+                <Volume2 size={13} className="text-emerald-300" />
+              ) : (
+                <VolumeX size={13} className="text-amber-300" />
+              )}
+              <span>{aAllMuted ? `Unmute A${laneIdx + 1}` : `Mute A${laneIdx + 1}`}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={laneAClips.length === 0}
+              onClick={() =>
+                runAction(() => onResetTrackEffects?.('A', laneIdx))
+              }
+              className="w-full px-3 py-1.5 text-left hover:bg-white/[0.08] disabled:opacity-40 disabled:pointer-events-none flex items-center gap-2 text-text-primary cursor-pointer"
+            >
+              <RotateCcw size={13} />
+              <span>Reset Audio FX on A{laneIdx + 1}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={laneAClips.length === 0}
+              onClick={() =>
+                runAction(() => onClearTrack?.('A', laneIdx, 'all'))
+              }
+              className="w-full px-3 py-1.5 text-left hover:bg-red-500/15 text-red-300 disabled:opacity-40 disabled:pointer-events-none flex items-center gap-2 cursor-pointer"
+            >
+              <Trash2 size={13} />
+              <span>Reset / Clear A{laneIdx + 1}</span>
+            </button>
+          </div>
+        )}
+
+        {/* Text & Captions Track Actions */}
+        {section === 'T' && (
+          <div className="py-1 flex flex-col">
+            {onToggleShowCaptions && (
+              <button
+                type="button"
+                onClick={() => runAction(() => onToggleShowCaptions?.())}
+                className="w-full px-3 py-1.5 text-left hover:bg-white/[0.08] flex items-center gap-2 text-text-primary cursor-pointer"
+              >
+                {showCaptions ? <EyeOff size={13} /> : <Eye size={13} />}
+                <span>{showCaptions ? 'Hide Captions' : 'Show Captions'}</span>
+              </button>
+            )}
+
+            {laneTCaptions.length > 0 && laneTOverlays.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  onClick={() =>
+                    runAction(() => onClearTrack?.('T', laneIdx, 'captions'))
+                  }
+                  className="w-full px-3 py-1.5 text-left hover:bg-white/[0.08] flex items-center gap-2 text-amber-200 cursor-pointer"
+                >
+                  <Captions size={13} />
+                  <span>Remove Captions ({laneTCaptions.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    runAction(() => onClearTrack?.('T', laneIdx, 'overlays'))
+                  }
+                  className="w-full px-3 py-1.5 text-left hover:bg-white/[0.08] flex items-center gap-2 text-sky-200 cursor-pointer"
+                >
+                  <Type size={13} />
+                  <span>Remove Text Overlays ({laneTOverlays.length})</span>
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              disabled={itemCount === 0}
+              onClick={() =>
+                runAction(() => onClearTrack?.('T', laneIdx, 'all'))
+              }
+              className="w-full px-3 py-1.5 text-left hover:bg-red-500/15 text-red-300 disabled:opacity-40 disabled:pointer-events-none flex items-center gap-2 cursor-pointer"
+            >
+              <Trash2 size={13} />
+              <span>Remove All Elements on T{laneIdx + 1}</span>
+            </button>
+          </div>
+        )}
+
+        {/* Global Reset Footer */}
+        <div className="border-t border-white/10 pt-1 mt-0.5">
+          <button
+            type="button"
+            disabled={!hasAnyItem}
+            onClick={() => runAction(() => onResetTimeline?.())}
+            className="w-full px-3 py-1.5 text-left hover:bg-red-500/15 text-red-400 disabled:opacity-40 disabled:pointer-events-none flex items-center gap-2 cursor-pointer"
+          >
+            <RotateCcw size={12} />
+            <span>Reset Whole Timeline</span>
+          </button>
+        </div>
+      </div>
+    );
+  };
 
   return (
     <section className="h-[272px] shrink-0 rounded-xl bg-base border border-border-subtle flex flex-col overflow-hidden select-none">
@@ -499,11 +819,36 @@ export function Timeline({
             variant="ghost"
             size="compact"
             disabled={!hasAnyItem}
+            onClick={() => onSplitLeftAtTime?.(timelineTime)}
+            title="Split & delete left of playhead (Q)"
+          >
+            <ArrowLeft size={12} />
+            Split Left
+          </Button>
+
+          <Button
+            variant="ghost"
+            size="compact"
+            disabled={!hasAnyItem}
             onClick={() => onSplitAtTime(timelineTime)}
             title="Split selected video, audio, or text at playhead (S)"
           >
-            Split at Playhead
+            <Scissors size={11} />
+            Split
           </Button>
+
+          <Button
+            variant="ghost"
+            size="compact"
+            disabled={!hasAnyItem}
+            onClick={() => onSplitRightAtTime?.(timelineTime)}
+            title="Split & delete right of playhead (W)"
+          >
+            Split Right
+            <ArrowRight size={12} />
+          </Button>
+
+          <span className="h-4 w-px bg-border-default mx-1" />
 
           <Button
             variant={snapEnabled ? 'toggleActive' : 'ghost'}
@@ -526,13 +871,32 @@ export function Timeline({
               Delete
             </Button>
           )}
+
+          {hasAnyItem && onResetTimeline && (
+            <Button
+              variant={confirmReset ? 'danger' : 'ghost'}
+              size="compact"
+              onClick={() => {
+                if (!confirmReset) {
+                  setConfirmReset(true);
+                } else {
+                  setConfirmReset(false);
+                  onResetTimeline();
+                }
+              }}
+              title="Clear all Video, Audio, and Text tracks (Undoable via Ctrl+Z)"
+            >
+              <RotateCcw size={12} />
+              {confirmReset ? 'Confirm Reset?' : 'Reset'}
+            </Button>
+          )}
         </div>
 
         <div className="flex items-center gap-3">
-          <span className="hidden lg:inline text-[11px] font-medium text-text-muted">
+          <span className="hidden xl:inline text-[11px] font-medium text-text-muted">
             {activeTool === 'split'
               ? 'Click any V, A, or T clip to split'
-              : 'Click any clip for Crop, Facecam, or Audio controls'}
+              : 'Right-click V/A/T track for options · Q/S/W split'}
           </span>
 
           <div className="flex items-center gap-1.5">
@@ -569,7 +933,7 @@ export function Timeline({
         </div>
       </div>
 
-      {/* Inline Video Clip Bar — Cleanly Separated "Crop" & "Facecam" Controls */}
+      {/* Inline Video Clip Bar */}
       {selectedVideoClip && (
         <div className="px-3 py-1.5 shrink-0 border-b border-border-subtle bg-[#101016] flex items-center gap-2 text-[11px]">
           <div className="flex items-center gap-1.5 text-white font-medium min-w-0">
@@ -585,7 +949,6 @@ export function Timeline({
 
           <span className="h-3.5 w-px bg-border-default" />
 
-          {/* 1. Pure Crop Tool */}
           <button
             type="button"
             onClick={() => onOpenCropModal?.()}
@@ -604,7 +967,6 @@ export function Timeline({
             )}
           </button>
 
-          {/* 2. Dedicated Facecam Tool */}
           <button
             type="button"
             onClick={() => onOpenFacecamModal?.()}
@@ -653,7 +1015,7 @@ export function Timeline({
         </div>
       )}
 
-      {/* Inline Per-Clip Audio Editor Bar */}
+      {/* Inline Per-Clip Audio Editor Bar (Volume, Speed, Fades, Compressor) */}
       {selectedAudioClip && onUpdateAudioClip && (
         <div className="px-3 py-1.5 shrink-0 border-b border-border-subtle bg-[#0e1110] flex flex-wrap items-center gap-x-3.5 gap-y-1.5 text-[11px]">
           <div className="flex items-center gap-1.5 text-emerald-300 font-medium min-w-0">
@@ -783,9 +1145,59 @@ export function Timeline({
             </label>
           </div>
 
+          {/* Per-Clip Audio Compressor */}
+          <div className="flex items-center gap-1.5 border-l border-border-default pl-2.5">
+            <span className="text-text-muted font-medium">Comp</span>
+            <div className="inline-flex items-center rounded-md bg-elevated border border-border-subtle p-0.5 gap-0.5">
+              {AUDIO_COMPRESSOR_PRESETS.map((p) => {
+                const isActive =
+                  (!activeSelectedComp.enabled && p.id === 'off') ||
+                  (activeSelectedComp.enabled &&
+                    activeSelectedComp.preset === p.id);
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() =>
+                      onUpdateAudioClip(selectedAudioClip.id, {
+                        compressor: getCompressorPreset(p.id),
+                      })
+                    }
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors cursor-pointer ${
+                      isActive
+                        ? p.id === 'off'
+                          ? 'bg-white/15 text-white'
+                          : 'bg-emerald-500/25 text-emerald-200 font-semibold'
+                        : 'text-text-secondary hover:text-white'
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {activeSelectedComp.enabled && (
+              <button
+                type="button"
+                onClick={() => setShowCompDetails((v) => !v)}
+                title="Fine-tune threshold, ratio, and makeup boost"
+                className={`h-6 px-1.5 rounded-md border text-[10px] flex items-center gap-1 cursor-pointer ${
+                  showCompDetails
+                    ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                    : 'bg-elevated border-border-subtle text-text-secondary hover:text-white'
+                }`}
+              >
+                <SlidersHorizontal size={10} />
+                Tune
+              </button>
+            )}
+          </div>
+
           <button
             type="button"
-            onClick={() =>
+            onClick={() => {
+              setShowCompDetails(false);
               onUpdateAudioClip(selectedAudioClip.id, {
                 volume: 1,
                 muted: false,
@@ -793,20 +1205,100 @@ export function Timeline({
                 preservePitch: true,
                 fadeIn: 0,
                 fadeOut: 0,
-              })
-            }
+                compressor: DEFAULT_AUDIO_COMPRESSOR,
+              });
+            }}
             title="Reset audio clip settings"
             className="ml-auto px-2 py-0.5 rounded-md bg-elevated border border-border-subtle text-[10px] text-text-secondary hover:text-white flex items-center gap-1 cursor-pointer"
           >
             <RotateCcw size={10} />
             Reset
           </button>
+
+          {activeSelectedComp.enabled && showCompDetails && (
+            <div className="w-full pt-1.5 mt-1 border-t border-border-subtle flex flex-wrap items-center gap-4 text-[10px]">
+              <label className="flex items-center gap-1.5 text-text-secondary">
+                <span>Threshold</span>
+                <input
+                  type="range"
+                  min={-45}
+                  max={-6}
+                  step={1}
+                  value={activeSelectedComp.threshold}
+                  onChange={(e) =>
+                    onUpdateAudioClip(selectedAudioClip.id, {
+                      compressor: {
+                        ...activeSelectedComp,
+                        threshold: Number(e.target.value),
+                        enabled: true,
+                        preset: 'custom',
+                      },
+                    })
+                  }
+                  className="w-20"
+                />
+                <span className="tabular-nums text-white w-10">
+                  {activeSelectedComp.threshold} dB
+                </span>
+              </label>
+
+              <label className="flex items-center gap-1.5 text-text-secondary">
+                <span>Ratio</span>
+                <input
+                  type="range"
+                  min={1.5}
+                  max={16}
+                  step={0.5}
+                  value={activeSelectedComp.ratio}
+                  onChange={(e) =>
+                    onUpdateAudioClip(selectedAudioClip.id, {
+                      compressor: {
+                        ...activeSelectedComp,
+                        ratio: Number(e.target.value),
+                        enabled: true,
+                        preset: 'custom',
+                      },
+                    })
+                  }
+                  className="w-20"
+                />
+                <span className="tabular-nums text-white w-9">
+                  {activeSelectedComp.ratio}:1
+                </span>
+              </label>
+
+              <label className="flex items-center gap-1.5 text-text-secondary">
+                <span>Boost</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={15}
+                  step={0.5}
+                  value={activeSelectedComp.makeupDb}
+                  onChange={(e) =>
+                    onUpdateAudioClip(selectedAudioClip.id, {
+                      compressor: {
+                        ...activeSelectedComp,
+                        makeupDb: Number(e.target.value),
+                        enabled: true,
+                        preset: 'custom',
+                      },
+                    })
+                  }
+                  className="w-20"
+                />
+                <span className="tabular-nums text-emerald-300 w-10">
+                  +{activeSelectedComp.makeupDb} dB
+                </span>
+              </label>
+            </div>
+          )}
         </div>
       )}
 
       {/* Multi-Track Body (V -> A -> T) */}
       <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden flex items-start bg-[#09090b]">
-        {/* Left Track Headers */}
+        {/* Left Track Headers (Right-Click for Track Menu) */}
         <div className="w-[74px] shrink-0 border-r border-border-subtle bg-[#0c0c0f] flex flex-col">
           <div className="h-6 border-b border-border-subtle px-2 flex items-center text-[10px] font-medium text-text-muted sticky top-0 z-20 bg-[#0c0c0f]">
             Time
@@ -815,14 +1307,20 @@ export function Timeline({
           {vLanes.map((laneIdx) => {
             const isDropGhost =
               dragSection?.section === 'V' && laneIdx >= baseVCount;
+            const isMenuOpen =
+              trackMenu?.section === 'V' && trackMenu?.laneIdx === laneIdx;
             return (
               <div
                 key={`vh_${laneIdx}`}
+                onContextMenu={(e) => openTrackContextMenu(e, 'V', laneIdx)}
+                title={`Video Track V${laneIdx + 1} · Right-click for options`}
                 style={{ height: `${V_ROW_H}px` }}
-                className={`border-b border-border-subtle px-2 flex items-center gap-1.5 text-[11px] font-medium ${
-                  isDropGhost
-                    ? 'text-white bg-white/[0.06]'
-                    : 'text-text-primary'
+                className={`border-b border-border-subtle px-2 flex items-center gap-1.5 text-[11px] font-medium cursor-context-menu transition-colors ${
+                  isMenuOpen
+                    ? 'bg-white/12 text-white'
+                    : isDropGhost
+                      ? 'text-white bg-white/[0.06]'
+                      : 'text-text-primary hover:bg-white/[0.04]'
                 }`}
               >
                 <Film size={11} className="shrink-0" />
@@ -834,17 +1332,35 @@ export function Timeline({
           {aLanes.map((laneIdx) => {
             const isDropGhost =
               dragSection?.section === 'A' && laneIdx >= baseACount;
+            const isMenuOpen =
+              trackMenu?.section === 'A' && trackMenu?.laneIdx === laneIdx;
+            const laneAudio = audioClips.filter(
+              (a) => (Number(a.trackIndex) || 0) === laneIdx
+            );
+            const allMuted =
+              laneAudio.length > 0 && laneAudio.every((a) => Boolean(a.muted));
+
             return (
               <div
                 key={`ah_${laneIdx}`}
+                onContextMenu={(e) => openTrackContextMenu(e, 'A', laneIdx)}
+                title={`Audio Track A${laneIdx + 1} · Right-click to mute or reset`}
                 style={{ height: `${A_ROW_H}px` }}
-                className={`border-b border-border-subtle px-2 flex items-center gap-1.5 text-[11px] font-medium ${
-                  isDropGhost
-                    ? 'text-emerald-300 bg-emerald-500/10'
-                    : 'text-emerald-300'
+                className={`border-b border-border-subtle px-2 flex items-center gap-1.5 text-[11px] font-medium cursor-context-menu transition-colors ${
+                  isMenuOpen
+                    ? 'bg-emerald-500/20 text-emerald-200'
+                    : allMuted
+                      ? 'text-red-300 bg-red-500/[0.06] hover:bg-red-500/12'
+                      : isDropGhost
+                        ? 'text-emerald-300 bg-emerald-500/10'
+                        : 'text-emerald-300 hover:bg-emerald-500/[0.06]'
                 }`}
               >
-                <Volume2 size={11} className="shrink-0" />
+                {allMuted ? (
+                  <VolumeX size={11} className="shrink-0" />
+                ) : (
+                  <Volume2 size={11} className="shrink-0" />
+                )}
                 <span>{isDropGhost ? `+ A${laneIdx + 1}` : `A${laneIdx + 1}`}</span>
               </div>
             );
@@ -853,14 +1369,20 @@ export function Timeline({
           {tLanes.map((laneIdx) => {
             const isDropGhost =
               dragSection?.section === 'T' && laneIdx >= baseTCount;
+            const isMenuOpen =
+              trackMenu?.section === 'T' && trackMenu?.laneIdx === laneIdx;
             return (
               <div
                 key={`th_${laneIdx}`}
+                onContextMenu={(e) => openTrackContextMenu(e, 'T', laneIdx)}
+                title={`Text & Captions T${laneIdx + 1} · Right-click to clear elements`}
                 style={{ height: `${T_ROW_H}px` }}
-                className={`border-b border-border-subtle px-2 flex items-center gap-1.5 text-[11px] font-medium ${
-                  isDropGhost
-                    ? 'text-sky-300 bg-sky-500/10'
-                    : 'text-sky-300'
+                className={`border-b border-border-subtle px-2 flex items-center gap-1.5 text-[11px] font-medium cursor-context-menu transition-colors ${
+                  isMenuOpen
+                    ? 'bg-sky-500/20 text-sky-200'
+                    : isDropGhost
+                      ? 'text-sky-300 bg-sky-500/10'
+                      : 'text-sky-300 hover:bg-sky-500/[0.06]'
                 }`}
               >
                 <Type size={11} className="shrink-0" />
@@ -911,6 +1433,7 @@ export function Timeline({
               return (
                 <div
                   key={`v_${laneIdx}`}
+                  onContextMenu={(e) => openTrackContextMenu(e, 'V', laneIdx)}
                   style={{ height: `${V_ROW_H}px` }}
                   className={`border-b border-border-subtle relative shrink-0 transition-colors ${
                     isDropTarget
@@ -1013,6 +1536,7 @@ export function Timeline({
               return (
                 <div
                   key={`a_${laneIdx}`}
+                  onContextMenu={(e) => openTrackContextMenu(e, 'A', laneIdx)}
                   style={{ height: `${A_ROW_H}px` }}
                   className={`border-b border-border-subtle relative shrink-0 transition-colors ${
                     isDropTarget
@@ -1042,6 +1566,7 @@ export function Timeline({
                         ? Math.round(Number(ac.volume) * 100)
                         : 100;
                     const speedVal = Number(ac.speed) || 1;
+                    const compEnabled = Boolean(ac.compressor?.enabled);
 
                     return (
                       <div
@@ -1050,7 +1575,7 @@ export function Timeline({
                           handleAudioPointerDown(e, ac, 'move')
                         }
                         style={{ left: `${left}px`, width: `${width}px` }}
-                        title={`${ac.title || 'Audio'} · Volume ${volPct}% · Speed ${speedVal.toFixed(2)}x · Click to edit`}
+                        title={`${ac.title || 'Audio'} · Volume ${volPct}% · Speed ${speedVal.toFixed(2)}x${compEnabled ? ' · Compressor On' : ''} · Click to edit`}
                         className={`absolute top-1 bottom-1 rounded-md border px-2 flex items-center justify-between gap-1.5 overflow-hidden transition-colors ${
                           activeTool === 'split'
                             ? 'cursor-crosshair'
@@ -1086,6 +1611,11 @@ export function Timeline({
                         </div>
 
                         <div className="flex items-center gap-1 shrink-0">
+                          {compEnabled && (
+                            <span className="px-1 py-0.2 rounded bg-sky-400/20 text-sky-200 text-[9px] font-semibold uppercase">
+                              Comp
+                            </span>
+                          )}
                           {Math.abs(speedVal - 1) > 0.01 && (
                             <span className="px-1 py-0.2 rounded bg-amber-400/20 text-amber-200 text-[9px] font-semibold tabular-nums">
                               {speedVal.toFixed(1)}x
@@ -1130,6 +1660,7 @@ export function Timeline({
               return (
                 <div
                   key={`t_${laneIdx}`}
+                  onContextMenu={(e) => openTrackContextMenu(e, 'T', laneIdx)}
                   style={{ height: `${T_ROW_H}px` }}
                   className={`border-b border-border-subtle relative shrink-0 transition-colors ${
                     isDropTarget
@@ -1219,6 +1750,8 @@ export function Timeline({
           </div>
         </div>
       </div>
+
+      {renderTrackContextMenu()}
     </section>
   );
 }

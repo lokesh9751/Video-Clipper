@@ -2,13 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Clock,
-  Film,
   FolderOpen,
-  Home,
   Keyboard,
   Loader2,
   Plus,
-  Scissors,
   Sparkles,
   Subtitles,
   Trash2,
@@ -28,6 +25,9 @@ import { formatDuration } from '@/utils/formatters';
 const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000/api/v1';
 
+// Toggle back to true when Recipes are ready to showcase
+const SHOW_RECIPES = false;
+
 const PLACEHOLDERS = [
   'Drop a YouTube link',
   'Drop a Twitch VOD or clip link',
@@ -35,15 +35,38 @@ const PLACEHOLDERS = [
   'Drop a video link or upload',
 ];
 
-function formatRelativeDate(dateStr) {
-  if (!dateStr) return 'Recently';
+function resolveTimestampMs(msVal, dateStr) {
+  if (Number.isFinite(Number(msVal)) && Number(msVal) > 0) {
+    return Number(msVal);
+  }
+  if (!dateStr) return null;
   const dt = new Date(dateStr);
-  if (Number.isNaN(dt.getTime())) return 'Recently';
-  const diffSec = Math.floor((Date.now() - dt.getTime()) / 1000);
-  if (diffSec < 60) return 'Just now';
+  return Number.isNaN(dt.getTime()) ? null : dt.getTime();
+}
+
+function formatRelativeDate(msVal, dateStr, nowMs) {
+  const ts = resolveTimestampMs(msVal, dateStr);
+  if (!ts) return 'Recently';
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 45) return 'Just now';
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
-  return dt.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  if (diffSec < 7 * 86400) return `${Math.floor(diffSec / 86400)}d ago`;
+  return new Date(ts).toLocaleDateString(undefined, {
+    month: 'short',
+    day: 'numeric',
+  });
+}
+
+function formatExactDateTime(msVal, dateStr) {
+  const ts = resolveTimestampMs(msVal, dateStr);
+  if (!ts) return '';
+  return new Date(ts).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
 }
 
 function RecipeArtwork({ id }) {
@@ -107,19 +130,27 @@ export default function DashboardPage() {
   const [projects, setProjects] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isCreatingBlank, setIsCreatingBlank] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [urlInput, setUrlInput] = useState('');
   const [selectedRecipe, setSelectedRecipe] = useState('long-video');
   const [placeholderIdx, setPlaceholderIdx] = useState(0);
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
 
-  // When non-null, transitions smoothly to the 2-column Configure Studio
   const [studioLaunch, setStudioLaunch] = useState(null);
 
   useEffect(() => {
     const id = window.setInterval(() => {
       setPlaceholderIdx((i) => (i + 1) % PLACEHOLDERS.length);
     }, 3200);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Keep relative timestamps live every 15 seconds
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 15000);
     return () => window.clearInterval(id);
   }, []);
 
@@ -135,6 +166,7 @@ export default function DashboardPage() {
           ? data.projects
           : [];
       setProjects(list);
+      setNowMs(Date.now());
     } catch {
       setProjects([]);
     } finally {
@@ -199,49 +231,16 @@ export default function DashboardPage() {
 
   return (
     <div className="h-screen w-screen overflow-hidden bg-canvas text-text-primary flex">
-      {/* Left Slim Icon Rail (56px, matches video home studio) */}
+      {/* Left Slim Rail (Brand Mark + Shortcuts only) */}
       <aside className="w-14 shrink-0 border-r border-border-subtle bg-[#0b0b0e] flex flex-col items-center justify-between py-3.5">
-        <div className="flex flex-col items-center gap-3">
-          {/* Minimal Studio Brand Mark */}
-          <button
-            type="button"
-            onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
-            title="Clipper Studio"
-            className="h-8 w-8 rounded-xl bg-white text-[#09090b] flex items-center justify-center font-display font-extrabold text-[13px] tracking-tighter cursor-pointer"
-          >
-            VC
-          </button>
-
-          <div className="w-5 h-px bg-border-subtle my-0.5" />
-
-          <button
-            type="button"
-            title="Home"
-            className="h-9 w-9 rounded-xl bg-white/10 text-white flex items-center justify-center cursor-pointer"
-          >
-            <Home size={17} strokeWidth={1.8} />
-          </button>
-
-          <button
-            type="button"
-            title="New Studio Project"
-            onClick={() =>
-              setStudioLaunch({ recipeId: selectedRecipe, url: '', file: null })
-            }
-            className="h-9 w-9 rounded-xl text-text-secondary hover:text-text-primary hover:bg-white/[0.06] flex items-center justify-center transition-colors cursor-pointer"
-          >
-            <Scissors size={17} strokeWidth={1.75} />
-          </button>
-
-          <button
-            type="button"
-            title="Blank Timeline Editor"
-            onClick={handleOpenBlankEditor}
-            className="h-9 w-9 rounded-xl text-text-secondary hover:text-text-primary hover:bg-white/[0.06] flex items-center justify-center transition-colors cursor-pointer"
-          >
-            <Film size={17} strokeWidth={1.75} />
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+          title="Clipper Studio"
+          className="h-8 w-8 rounded-xl bg-white text-[#09090b] flex items-center justify-center font-display font-extrabold text-[13px] tracking-tighter cursor-pointer"
+        >
+          VC
+        </button>
 
         <button
           type="button"
@@ -284,7 +283,7 @@ export default function DashboardPage() {
             </div>
           </header>
 
-          {/* Hero Command Bar (matches 00:00–00:04) */}
+          {/* Hero Command Bar */}
           <section className="flex flex-col items-center gap-6 pt-4">
             <div className="text-center flex flex-col gap-1.5">
               <h1 className="font-display text-[26px] sm:text-[30px] font-bold tracking-tight text-text-primary">
@@ -317,7 +316,6 @@ export default function DashboardPage() {
               onSubmit={handleCommandSubmit}
               className="w-full max-w-[760px] rounded-2xl bg-[#131317] border border-white/10 focus-within:border-white/25 p-2 flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shadow-[var(--shadow-card)] transition-colors"
             >
-              {/* Upload Plus Trigger + URL Input */}
               <div className="flex-1 flex items-center gap-2 px-1.5 min-w-0">
                 <button
                   type="button"
@@ -336,10 +334,8 @@ export default function DashboardPage() {
                 />
               </div>
 
-              {/* Divider */}
               <div className="hidden sm:block w-px h-8 bg-white/10 shrink-0" />
 
-              {/* Recipe Dropdown */}
               <label className="flex flex-col justify-center px-2.5 py-1 rounded-xl hover:bg-white/[0.04] transition-colors cursor-pointer shrink-0">
                 <span className="text-[10px] font-medium text-text-muted leading-none mb-0.5">
                   Recipe
@@ -361,7 +357,6 @@ export default function DashboardPage() {
                 </select>
               </label>
 
-              {/* Pure White Primary CTA */}
               <Button
                 type="submit"
                 variant="primary"
@@ -373,44 +368,46 @@ export default function DashboardPage() {
             </form>
           </section>
 
-          {/* Start with a Recipe Row */}
-          <section className="flex flex-col gap-3">
-            <div className="flex items-center justify-between">
-              <h2 className="font-display text-[13px] font-semibold text-text-secondary">
-                Start with a Recipe
-              </h2>
-            </div>
+          {/* Start with a Recipe Row (hidden until ready) */}
+          {SHOW_RECIPES && (
+            <section className="flex flex-col gap-3">
+              <div className="flex items-center justify-between">
+                <h2 className="font-display text-[13px] font-semibold text-text-secondary">
+                  Start with a Recipe
+                </h2>
+              </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              {STUDIO_RECIPES.map((recipe) => (
-                <button
-                  key={recipe.id}
-                  type="button"
-                  onClick={() =>
-                    setStudioLaunch({
-                      recipeId: recipe.id,
-                      url: urlInput.trim(),
-                      file: null,
-                    })
-                  }
-                  className="group relative rounded-2xl bg-base hover:bg-elevated border border-border-subtle hover:border-border-strong p-3.5 flex items-center gap-3.5 text-left transition-all cursor-pointer"
-                >
-                  <RecipeArtwork id={recipe.id} />
-                  <div className="min-w-0 flex flex-col gap-0.5">
-                    <span className="text-[13px] font-semibold text-text-primary group-hover:text-white truncate">
-                      {recipe.name}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                {STUDIO_RECIPES.map((recipe) => (
+                  <button
+                    key={recipe.id}
+                    type="button"
+                    onClick={() =>
+                      setStudioLaunch({
+                        recipeId: recipe.id,
+                        url: urlInput.trim(),
+                        file: null,
+                      })
+                    }
+                    className="group relative rounded-2xl bg-base hover:bg-elevated border border-border-subtle hover:border-border-strong p-3.5 flex items-center gap-3.5 text-left transition-all cursor-pointer"
+                  >
+                    <RecipeArtwork id={recipe.id} />
+                    <div className="min-w-0 flex flex-col gap-0.5">
+                      <span className="text-[13px] font-semibold text-text-primary group-hover:text-white truncate">
+                        {recipe.name}
+                      </span>
+                      <span className="text-[11px] text-text-muted line-clamp-2 leading-snug">
+                        {recipe.subtitle}
+                      </span>
+                    </div>
+                    <span className="absolute top-2.5 right-2.5 text-[9px] font-mono uppercase px-1.5 py-0.5 rounded-md bg-white/[0.06] text-text-secondary">
+                      {recipe.tag}
                     </span>
-                    <span className="text-[11px] text-text-muted line-clamp-2 leading-snug">
-                      {recipe.subtitle}
-                    </span>
-                  </div>
-                  <span className="absolute top-2.5 right-2.5 text-[9px] font-mono uppercase px-1.5 py-0.5 rounded-md bg-white/[0.06] text-text-secondary">
-                    {recipe.tag}
-                  </span>
-                </button>
-              ))}
-            </div>
-          </section>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
 
           {/* Recent Projects Grid */}
           <section className="flex flex-col gap-3.5 pb-8">
@@ -469,7 +466,7 @@ export default function DashboardPage() {
                     No projects yet
                   </p>
                   <p className="text-[12px] text-text-secondary max-w-[320px]">
-                    Paste a link above, choose a recipe, or upload a local video to create your first project.
+                    Paste a link above or upload a local video to create your first project.
                   </p>
                 </div>
               </div>
@@ -483,6 +480,20 @@ export default function DashboardPage() {
                     proj.totalDuration ?? proj.total_duration ?? 0
                   );
                   const updatedAt = proj.updatedAt ?? proj.updated_at;
+                  const createdAt = proj.createdAt ?? proj.created_at;
+                  const updatedLabel = formatRelativeDate(
+                    proj.updatedAtMs,
+                    updatedAt,
+                    nowMs
+                  );
+                  const createdExact = formatExactDateTime(
+                    proj.createdAtMs,
+                    createdAt
+                  );
+                  const updatedExact = formatExactDateTime(
+                    proj.updatedAtMs,
+                    updatedAt
+                  );
 
                   return (
                     <div
@@ -498,34 +509,29 @@ export default function DashboardPage() {
                       }}
                       className="group rounded-2xl bg-base hover:bg-elevated border border-border-subtle hover:border-border-strong overflow-hidden flex flex-col cursor-pointer transition-all"
                     >
-                      {/* Project Card Preview Header */}
                       <div className="aspect-video bg-[#0d0d11] border-b border-border-subtle relative flex items-center justify-center overflow-hidden">
                         <div className="h-10 w-10 rounded-xl bg-white/[0.04] border border-white/[0.07] flex items-center justify-center text-text-muted group-hover:text-text-primary group-hover:scale-105 transition-all">
                           <Video size={18} strokeWidth={1.6} />
                         </div>
 
-                        {/* Top-left Clip Count Pill */}
                         <span className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded-md bg-black/70 border border-white/10 text-[10px] font-mono text-text-secondary">
                           {clipCount} clip{clipCount === 1 ? '' : 's'}
                         </span>
 
-                        {/* Bottom-right Duration Pill */}
                         <span className="absolute bottom-2.5 right-2.5 px-1.5 py-0.5 rounded-md bg-black/75 border border-white/10 text-[10px] font-mono tabular-timecode text-text-primary">
                           {formatDuration(totalDur)}
                         </span>
 
-                        {/* Hover Delete Action */}
                         <button
                           type="button"
                           onClick={(e) => handleDeleteProject(e, proj.id)}
-                          title="Delete project"
+                          title="Delete project & local media"
                           className="opacity-0 group-hover:opacity-100 absolute top-2.5 right-2.5 h-7 w-7 rounded-lg bg-black/75 hover:bg-red-500/80 border border-white/10 flex items-center justify-center text-text-secondary hover:text-white transition-all cursor-pointer"
                         >
                           <Trash2 size={13} />
                         </button>
                       </div>
 
-                      {/* Card Footer */}
                       <div className="p-3.5 flex flex-col gap-1">
                         <div
                           title={proj.title}
@@ -533,9 +539,23 @@ export default function DashboardPage() {
                         >
                           {proj.title || 'Untitled Project'}
                         </div>
-                        <div className="flex items-center gap-1.5 text-[11px] text-text-muted">
-                          <Clock size={11} />
-                          <span>{formatRelativeDate(updatedAt)}</span>
+                        <div
+                          title={
+                            createdExact
+                              ? `Created ${createdExact} · Updated ${updatedExact}`
+                              : undefined
+                          }
+                          className="flex items-center justify-between gap-2 text-[11px] text-text-muted"
+                        >
+                          <span className="flex items-center gap-1.5 truncate">
+                            <Clock size={11} className="shrink-0" />
+                            <span>{updatedLabel}</span>
+                          </span>
+                          {createdExact && (
+                            <span className="text-[10px] text-text-muted/80 truncate">
+                              {createdExact}
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>

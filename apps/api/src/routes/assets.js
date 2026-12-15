@@ -16,6 +16,9 @@ const execFileAsync = promisify(execFile);
 const UPLOADS_DIR = path.resolve(import.meta.dirname, '../../uploads');
 const FFPROBE_BIN = process.env.FFPROBE_PATH || 'ffprobe';
 const FFMPEG_BIN = process.env.FFMPEG_PATH || 'ffmpeg';
+const AI_SERVICE_URL = (
+  process.env.AI_SERVICE_URL || 'http://127.0.0.1:8000'
+).replace(/\/+$/, '');
 const MAX_FILE_SIZE_BYTES = 500 * 1024 * 1024;
 const MAX_AUDIO_SIZE_BYTES = 120 * 1024 * 1024;
 
@@ -51,9 +54,14 @@ const uploadVideo = multer({
   limits: { fileSize: MAX_FILE_SIZE_BYTES },
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
-    if (!ALLOWED_VIDEO_EXTENSIONS.has(ext) || !ALLOWED_VIDEO_MIMES.has(file.mimetype)) {
+    if (
+      !ALLOWED_VIDEO_EXTENSIONS.has(ext) ||
+      !ALLOWED_VIDEO_MIMES.has(file.mimetype)
+    ) {
       return cb(
-        new Error('Unsupported video format. Allowed types: MP4, MOV, WebM, MKV.')
+        new Error(
+          'Unsupported video format. Allowed types: MP4, MOV, WebM, MKV.'
+        )
       );
     }
     cb(null, true);
@@ -79,7 +87,15 @@ const uploadAudio = multer({
 async function probeAudioOnly(filePath) {
   const { stdout } = await execFileAsync(
     FFPROBE_BIN,
-    ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', filePath],
+    [
+      '-v',
+      'error',
+      '-print_format',
+      'json',
+      '-show_format',
+      '-show_streams',
+      filePath,
+    ],
     { timeout: 15000, maxBuffer: 1024 * 1024 * 5 }
   );
   const parsed = JSON.parse(stdout);
@@ -321,6 +337,66 @@ router.post('/:assetId/detect-facecam', async (req, res) => {
   }
 });
 
+// POST /api/v1/assets/:assetId/analyze-facecam-scenes
+// Universal scene-aware facecam & layout classifier
+router.post('/:assetId/analyze-facecam-scenes', async (req, res) => {
+  const { startTime = null, endTime = null } = req.body || {};
+
+  try {
+    const [rows] = await pool.query(
+      'SELECT asset_id, filename FROM assets WHERE asset_id = ?',
+      [req.params.assetId]
+    );
+    if (rows.length === 0) {
+      return res.status(404).json({ error: 'Source asset not found.' });
+    }
+
+    const safeName = path.basename(rows[0].filename || '');
+    const fullPath = path.join(UPLOADS_DIR, safeName);
+    if (!fsSync.existsSync(fullPath)) {
+      return res.status(404).json({ error: 'Source file is missing on disk.' });
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 120000);
+
+    let aiRes;
+    try {
+      aiRes = await fetch(`${AI_SERVICE_URL}/facecam/analyze-scenes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          filePath: fullPath,
+          startTime: startTime != null ? Number(startTime) : null,
+          endTime: endTime != null ? Number(endTime) : null,
+        }),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const payload = await aiRes.json().catch(() => null);
+    if (!aiRes.ok) {
+      throw new Error(
+        payload?.detail ||
+          payload?.error ||
+          `AI scene analysis failed (${aiRes.status}).`
+      );
+    }
+
+    return res.json({ analysis: payload });
+  } catch (err) {
+    return res.status(502).json({
+      error:
+        err.name === 'AbortError'
+          ? 'Scene facecam analysis timed out.'
+          : err.message ||
+            'Scene facecam analysis failed. Confirm `npm run dev:ai` is running.',
+    });
+  }
+});
+
 // POST /api/v1/assets/:assetId/extract-facecam
 // Crops the detected/selected facecam box into a brand-new standalone MP4 asset
 router.post('/:assetId/extract-facecam', async (req, res) => {
@@ -407,7 +483,9 @@ router.post('/:assetId/extract-facecam', async (req, res) => {
     } catch (ffErr) {
       await fs.unlink(outPath).catch(() => {});
       throw new Error(
-        ffErr?.stderr?.slice(-400) || ffErr.message || 'Facecam extraction failed.'
+        ffErr?.stderr?.slice(-400) ||
+          ffErr.message ||
+          'Facecam extraction failed.'
       );
     }
 
@@ -441,4 +519,88 @@ router.post('/:assetId/extract-facecam', async (req, res) => {
   }
 });
 
+
+export async function cleanupOrphanAssets(candidateAssetIds = []) {
+  const uniqueIds = [
+    ...new Set((candidateAssetIds || []).filter((id) => typeof id === 'string' && id.trim())),
+  ];
+  const deletedFiles = [];
+
+  for (const assetId of uniqueIds) {
+    try {
+      const [refRows] = await pool.query(
+        'SELECT COUNT(*) AS cnt FROM project_assets WHERE asset_id = ?',
+        [assetId]
+      );
+      if (Number(refRows?.[0]?.cnt || 0) > 0) {
+        continue;
+      }
+
+      const [assetRows] = await pool.query(
+        'SELECT filename FROM assets WHERE asset_id = ?',
+        [assetId]
+      );
+      const filename = assetRows?.[0]?.filename || null;
+
+      await pool
+        .query('DELETE FROM transcripts WHERE asset_id = ?', [assetId])
+        .catch(() => {});
+      await pool.query('DELETE FROM assets WHERE asset_id = ?', [assetId]);
+
+      if (filename) {
+        const safeName = path.basename(filename);
+        const fullPath = path.join(UPLOADS_DIR, safeName);
+        if (fsSync.existsSync(fullPath)) {
+          await fs.unlink(fullPath).catch(() => {});
+          deletedFiles.push(safeName);
+          console.log(`[assets] Removed orphaned media from disk: ${safeName}`);
+        }
+      }
+    } catch (err) {
+      console.warn(`[assets] Cleanup warning for ${assetId}:`, err.message);
+    }
+  }
+
+  return deletedFiles;
+}
+
+// DELETE /api/v1/assets/:assetId?projectId=...
+// Unlinks asset from project and deletes the file from apps/api/uploads if unused elsewhere
+router.delete('/:assetId', async (req, res) => {
+  const assetId = String(req.params.assetId || '').trim();
+  const projectId = req.query.projectId
+    ? String(req.query.projectId).trim()
+    : req.body?.projectId
+      ? String(req.body.projectId).trim()
+      : null;
+
+  if (!assetId) {
+    return res.status(400).json({ error: 'Asset ID is required.' });
+  }
+
+  try {
+    if (projectId) {
+      await pool.query(
+        'DELETE FROM project_assets WHERE project_id = ? AND asset_id = ?',
+        [projectId, assetId]
+      );
+    } else {
+      await pool.query('DELETE FROM project_assets WHERE asset_id = ?', [
+        assetId,
+      ]);
+    }
+
+    const deletedFiles = await cleanupOrphanAssets([assetId]);
+    return res.json({
+      deleted: true,
+      assetId,
+      removedFromDisk: deletedFiles.length > 0,
+      deletedFiles,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      error: err.message || 'Failed to delete asset.',
+    });
+  }
+});
 export default router;

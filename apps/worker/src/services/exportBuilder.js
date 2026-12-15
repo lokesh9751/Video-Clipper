@@ -22,6 +22,23 @@ function buildAtempoChain(speed) {
   return filters.join(',');
 }
 
+function buildCompressorFilter(rawComp) {
+  if (!rawComp || typeof rawComp !== 'object' || !rawComp.enabled) {
+    return null;
+  }
+  const thresholdDb = clamp(Number(rawComp.threshold ?? -24), -50, -1);
+  const thresholdLin = clamp(Math.pow(10, thresholdDb / 20), 0.001, 1);
+  const ratio = clamp(Number(rawComp.ratio ?? 4), 1, 20);
+  const attackMs = clamp(Number(rawComp.attack ?? 0.005) * 1000, 0.5, 500);
+  const releaseMs = clamp(Number(rawComp.release ?? 0.12) * 1000, 10, 2000);
+  const kneeDb = clamp(Number(rawComp.knee ?? 12), 0, 30);
+  const kneeFactor = clamp(1 + (kneeDb / 30) * 5, 1, 8);
+  const makeupDb = clamp(Number(rawComp.makeupDb ?? 0), 0, 18);
+  const makeupLin = clamp(Math.pow(10, makeupDb / 20), 1, 16);
+
+  return `acompressor=threshold=${thresholdLin.toFixed(5)}:ratio=${ratio.toFixed(2)}:attack=${attackMs.toFixed(1)}:release=${releaseMs.toFixed(1)}:knee=${kneeFactor.toFixed(2)}:makeup=${makeupLin.toFixed(3)}`;
+}
+
 function getAudioDuration(ac) {
   const srcDur = Math.max(
     0,
@@ -174,7 +191,6 @@ export function buildCustomExportPlan({
       const lr = clip.layerRect;
       const lw = makeEven(Math.round(width * clamp(lr.w ?? 1, 0.1, 1)));
       const lh = makeEven(Math.round(height * clamp(lr.h ?? 1, 0.1, 1)));
-      // Normalized top-left coordinates matching CSS left/top 1:1
       const lx = Math.min(
         Math.max(0, width - lw),
         Math.round(clamp(Number(lr.x ?? 0), 0, 0.98) * width)
@@ -184,7 +200,6 @@ export function buildCustomExportPlan({
         Math.round(clamp(Number(lr.y ?? 0), 0, 0.98) * height)
       );
 
-      // Apply manual crop inside this layer if the user cropped V1 or V2 independently
       const mb =
         effectiveCrop?.mode === 'manual' && effectiveCrop?.manualBox
           ? effectiveCrop.manualBox
@@ -212,7 +227,6 @@ export function buildCustomExportPlan({
           `[lr_raw_${idx}][lr_mask_${idx}]alphamerge,setpts=PTS-STARTPTS+${tStart.toFixed(3)}/TB[${clipTimedLabel}]`
         );
 
-        // Subtle rounded white/28% border behind floating PiP
         filterParts.push(
           `color=c=white:s=${bw}x${bh}:r=${fps}:d=0.05,format=yuva420p,loop=-1:size=1:start=0,trim=duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS[lr_bc_${idx}]`
         );
@@ -369,7 +383,7 @@ export function buildCustomExportPlan({
     filterParts.push(`[${currentBase}]format=yuv420p[vout]`);
   }
 
-  // 2. Audio Mixing (Independent + External Audio, Speed with/without Pitch, Fade In/Out, Volume)
+  // 2. Audio Mixing (Independent + External Audio, Speed with/without Pitch, Per-Clip Compressor, Fades, Volume)
   filterParts.push(
     `anullsrc=r=48000:cl=stereo,atrim=0:${totalDuration.toFixed(3)},asetpts=PTS-STARTPTS[asilence]`
   );
@@ -397,6 +411,7 @@ export function buildCustomExportPlan({
     );
     const fadeIn = clamp(Number(ac.fadeIn) || 0, 0, playDur * 0.5);
     const fadeOut = clamp(Number(ac.fadeOut) || 0, 0, playDur * 0.5);
+    const compFilter = buildCompressorFilter(ac.compressor);
 
     const chain = [
       `atrim=start=${srcStart.toFixed(3)}:end=${srcEnd.toFixed(3)}`,
@@ -411,6 +426,11 @@ export function buildCustomExportPlan({
         chain.push(`asetrate=${Math.round(48000 * speed)}`);
         chain.push('aresample=48000');
       }
+    }
+
+    // Per-clip dynamic range compressor (pre-fader so fade tails never pump)
+    if (compFilter) {
+      chain.push(compFilter);
     }
 
     if (fadeIn > 0.01) {

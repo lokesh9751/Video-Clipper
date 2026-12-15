@@ -30,6 +30,7 @@ import {
   computeFrameLayout,
   renderLayoutToCanvas,
 } from '@/utils/captionCanvasRenderer';
+import { resolveAudioCompressor } from '@/utils/audioCompressor';
 
 const RATIO_MAP = {
   '16:9': 16 / 9,
@@ -189,6 +190,8 @@ export function VideoPreview({
 }) {
   const videoRefs = useRef(new Map());
   const audioRefs = useRef(new Map());
+  const audioCtxRef = useRef(null);
+  const audioGraphRefs = useRef(new Map());
   const matteRef = useRef(null);
   const stageRef = useRef(null);
   const facecamCanvasRef = useRef(null);
@@ -211,6 +214,62 @@ export function VideoPreview({
 
   const aspectRatio = project.settings?.aspectRatio || '16:9';
   const targetRatio = RATIO_MAP[aspectRatio] || 16 / 9;
+
+  useEffect(() => {
+    return () => {
+      for (const graph of audioGraphRefs.current.values()) {
+        try {
+          graph.source.disconnect();
+          graph.compressor.disconnect();
+          graph.makeupGain.disconnect();
+        } catch {
+          // ignore disconnect errors during teardown
+        }
+      }
+      audioGraphRefs.current.clear();
+      if (audioCtxRef.current) {
+        audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+      }
+    };
+  }, []);
+
+  const ensureAudioGraph = (channelKey, el) => {
+    const existing = audioGraphRefs.current.get(channelKey);
+    if (existing && existing.el === el) {
+      return existing;
+    }
+    if (existing) {
+      try {
+        existing.source.disconnect();
+        existing.compressor.disconnect();
+        existing.makeupGain.disconnect();
+      } catch {
+        // ignore stale cleanup
+      }
+      audioGraphRefs.current.delete(channelKey);
+    }
+
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return null;
+      if (!audioCtxRef.current) {
+        audioCtxRef.current = new AudioCtx();
+      }
+      const ctx = audioCtxRef.current;
+      const source = ctx.createMediaElementSource(el);
+      const compressor = ctx.createDynamicsCompressor();
+      const makeupGain = ctx.createGain();
+      source.connect(compressor);
+      compressor.connect(makeupGain);
+      makeupGain.connect(ctx.destination);
+      const node = { el, ctx, source, compressor, makeupGain };
+      audioGraphRefs.current.set(channelKey, node);
+      return node;
+    } catch {
+      return null;
+    }
+  };
 
   useEffect(() => {
     if (typeof document === 'undefined' || !document.fonts?.ready) return;
@@ -399,8 +458,45 @@ export function VideoPreview({
 
         const baseVol =
           activeAc.volume != null ? Math.max(0, Number(activeAc.volume)) : 1;
-        el.volume = Math.max(0, Math.min(1, baseVol * fadeMult));
+        const targetGain = baseVol * fadeMult;
+        el.volume = Math.max(0, Math.min(1, targetGain));
         el.muted = monitorMuted || Boolean(activeAc.muted);
+
+        // Per-Clip Live Web Audio Compressor + Makeup / Over-100% Volume Gain
+        const comp = resolveAudioCompressor(activeAc.compressor);
+        const existingGraph = audioGraphRefs.current.get(ch.key);
+        const graph =
+          comp.enabled || targetGain > 1
+            ? ensureAudioGraph(ch.key, el)
+            : existingGraph;
+
+        if (graph) {
+          const { ctx, compressor, makeupGain } = graph;
+          if (playing && ctx.state === 'suspended') {
+            ctx.resume().catch(() => {});
+          }
+          const now = ctx.currentTime;
+          const volOverflow = targetGain > 1 ? targetGain : 1;
+
+          if (comp.enabled) {
+            compressor.threshold.setTargetAtTime(comp.threshold, now, 0.015);
+            compressor.knee.setTargetAtTime(comp.knee, now, 0.015);
+            compressor.ratio.setTargetAtTime(comp.ratio, now, 0.015);
+            compressor.attack.setTargetAtTime(comp.attack, now, 0.015);
+            compressor.release.setTargetAtTime(comp.release, now, 0.015);
+            const linearMakeup = Math.pow(10, comp.makeupDb / 20);
+            makeupGain.gain.setTargetAtTime(
+              linearMakeup * volOverflow,
+              now,
+              0.015
+            );
+          } else {
+            compressor.threshold.setTargetAtTime(0, now, 0.015);
+            compressor.knee.setTargetAtTime(0, now, 0.015);
+            compressor.ratio.setTargetAtTime(1, now, 0.015);
+            makeupGain.gain.setTargetAtTime(volOverflow, now, 0.015);
+          }
+        }
 
         const targetSrc = srcStart + elapsed * speed;
         const drift = Math.abs(el.currentTime - targetSrc);
@@ -1295,9 +1391,24 @@ export function VideoPreview({
           {audioChannels.map((ch) => (
             <audio
               key={ch.key}
+              crossOrigin="anonymous"
               ref={(node) => {
-                if (node) audioRefs.current.set(ch.key, node);
-                else audioRefs.current.delete(ch.key);
+                if (node) {
+                  audioRefs.current.set(ch.key, node);
+                } else {
+                  audioRefs.current.delete(ch.key);
+                  const oldGraph = audioGraphRefs.current.get(ch.key);
+                  if (oldGraph) {
+                    try {
+                      oldGraph.source.disconnect();
+                      oldGraph.compressor.disconnect();
+                      oldGraph.makeupGain.disconnect();
+                    } catch {
+                      // ignore
+                    }
+                    audioGraphRefs.current.delete(ch.key);
+                  }
+                }
               }}
               src={ch.url}
               preload="auto"

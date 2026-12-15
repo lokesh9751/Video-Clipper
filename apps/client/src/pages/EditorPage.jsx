@@ -49,6 +49,7 @@ import { VideoPreview } from '@/components/video-player/VideoPreview';
 import { Timeline } from '@/components/timeline/Timeline';
 import { ExportModal } from '@/components/export/ExportModal';
 import {
+  deleteAssetFile,
   extractFacecamAsset,
   fetchAssets,
   isAudioOnlyAsset,
@@ -64,7 +65,8 @@ import {
   resolveCaptionSyncSettings,
   splitCaptionPatchBySync,
 } from '@/utils/captionStyles';
-import { detectVideoFacecam } from '@/utils/facecamDetector';
+import { analyzeVideoFacecamScenes } from '@/utils/facecamDetector';
+import { AiFeaturesModal } from '@/components/ai/AiFeaturesModal';
 
 const RAIL_ITEMS = [
   { id: 'media', label: 'Media', icon: Film },
@@ -119,6 +121,175 @@ function getMaxTimelineDuration(clips = [], audioClips = []) {
     return Math.max(m, (Number(a.timelineStart) || 0) + srcDur / speed);
   }, 0);
   return Math.max(maxV, maxA);
+}
+
+/**
+ * Turns analyzed scenes into contiguous non-overlapping segments covering [spanStart, spanEnd]
+ * and merges adjacent non-facecam scenes so V1 stays clean with zero black-bar gaps.
+ */
+function buildContiguousSceneSegments(scenes, spanStart, spanEnd, fallbackBox) {
+  const startB = r3(Math.max(0, Number(spanStart) || 0));
+  const endB = r3(Math.max(startB + 0.1, Number(spanEnd) || startB + 0.1));
+
+  const clipped = (scenes || [])
+    .map((sc) => {
+      const s = r3(Math.max(startB, Number(sc.start ?? startB)));
+      const e = r3(Math.min(endB, Number(sc.end ?? endB)));
+      if (e - s < 0.08) return null;
+      const enabled = sc.enabled !== false;
+      const box = sc.facecamBox || (sc.hasFacecam ? fallbackBox : null);
+      const needsFacecam = Boolean(sc.hasFacecam && enabled && box);
+      return {
+        start: s,
+        end: e,
+        layoutType:
+          sc.layoutType || (needsFacecam ? 'overlay_facecam' : 'no_face'),
+        needsFacecam,
+        facecamBox: needsFacecam ? box : null,
+      };
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.start - b.start);
+
+  if (clipped.length === 0) {
+    return [
+      {
+        start: startB,
+        end: endB,
+        layoutType: 'no_face',
+        needsFacecam: false,
+        facecamBox: null,
+      },
+    ];
+  }
+
+  const filled = [];
+  let cursor = startB;
+
+  for (const seg of clipped) {
+    const segStart = Math.max(cursor, seg.start);
+    if (segStart - cursor >= 0.08) {
+      filled.push({
+        start: r3(cursor),
+        end: r3(segStart),
+        layoutType: 'no_face',
+        needsFacecam: false,
+        facecamBox: null,
+      });
+    } else if (filled.length > 0 && segStart > cursor) {
+      filled[filled.length - 1].end = r3(segStart);
+    }
+
+    if (seg.end > segStart + 0.08) {
+      filled.push({
+        ...seg,
+        start: r3(segStart),
+        end: r3(seg.end),
+      });
+      cursor = seg.end;
+    }
+  }
+
+  if (endB - cursor >= 0.08) {
+    filled.push({
+      start: r3(cursor),
+      end: endB,
+      layoutType: 'no_face',
+      needsFacecam: false,
+      facecamBox: null,
+    });
+  } else if (filled.length > 0 && endB > cursor) {
+    filled[filled.length - 1].end = endB;
+  }
+
+  const compact = [];
+  for (const seg of filled) {
+    const prev = compact[compact.length - 1];
+    if (prev && !prev.needsFacecam && !seg.needsFacecam) {
+      prev.end = seg.end;
+    } else {
+      compact.push({ ...seg });
+    }
+  }
+
+  return compact;
+}
+
+/**
+ * Restores V1 segments belonging to a removed facecamGroupId back to full frame,
+ * merging contiguous V1 segments back into a single clip if they haven't been rearranged.
+ */
+function restoreV1ForRemovedGroup(clips, groupId) {
+  if (!groupId) return clips;
+
+  const groupV1 = clips
+    .filter((c) => c.role !== 'facecam' && c.facecamGroupId === groupId)
+    .sort(
+      (a, b) => (Number(a.timelineStart) || 0) - (Number(b.timelineStart) || 0)
+    );
+
+  if (groupV1.length === 0) return clips;
+
+  const first = groupV1[0];
+  let canMerge = groupV1.length > 1;
+  for (let i = 1; i < groupV1.length && canMerge; i++) {
+    const prev = groupV1[i - 1];
+    const cur = groupV1[i];
+    const prevEnd = (Number(prev.timelineStart) || 0) + getClipDuration(prev);
+    const sameAsset = cur.assetId === first.assetId;
+    const sameTrack =
+      (Number(cur.trackIndex) || 0) === (Number(first.trackIndex) || 0);
+    const contiguousTimeline =
+      Math.abs((Number(cur.timelineStart) || 0) - prevEnd) < 0.08;
+    const contiguousSource =
+      Math.abs((Number(cur.sourceStart) || 0) - (Number(prev.sourceEnd) || 0)) <
+      0.08;
+    if (!sameAsset || !sameTrack || !contiguousTimeline || !contiguousSource) {
+      canMerge = false;
+    }
+  }
+
+  if (!canMerge) {
+    return clips.map((c) => {
+      if (c.role === 'facecam' || c.facecamGroupId !== groupId) return c;
+      const {
+        layerRect: _lr,
+        facecamGroupId: _fg,
+        hasFacecamSegment: _hfs,
+        sceneLayoutType: _slt,
+        ...rest
+      } = c;
+      return rest;
+    });
+  }
+
+  const last = groupV1[groupV1.length - 1];
+  const {
+    layerRect: _lr,
+    facecamGroupId: _fg,
+    hasFacecamSegment: _hfs,
+    sceneLayoutType: _slt,
+    ...cleanFirst
+  } = first;
+  const mergedV1 = {
+    ...cleanFirst,
+    sourceStart: Number(first.sourceStart) || 0,
+    sourceEnd: Number(last.sourceEnd) || 0,
+  };
+
+  let inserted = false;
+  const out = [];
+  for (const c of clips) {
+    if (c.role !== 'facecam' && c.facecamGroupId === groupId) {
+      if (!inserted) {
+        out.push(mergedV1);
+        inserted = true;
+      }
+    } else {
+      out.push(c);
+    }
+  }
+  return out;
 }
 
 function splitVideoClipInPlace(doc, clipId, splitTime) {
@@ -248,22 +419,22 @@ function trimVideoClipWithLinkedAudio(doc, clipId, range) {
   const nextClips = (doc.clips || []).map((c) =>
     c.id === clipId
       ? {
-          ...c,
-          sourceStart: nextStart,
-          sourceEnd: nextEnd,
-          timelineStart: nextTimelineStart,
-        }
+        ...c,
+        sourceStart: nextStart,
+        sourceEnd: nextEnd,
+        timelineStart: nextTimelineStart,
+      }
       : c
   );
 
   const nextAudio = (doc.audioClips || []).map((ac) =>
     ac.linkedClipId === clipId
       ? {
-          ...ac,
-          sourceStart: nextStart,
-          sourceEnd: nextEnd,
-          timelineStart: nextTimelineStart,
-        }
+        ...ac,
+        sourceStart: nextStart,
+        sourceEnd: nextEnd,
+        timelineStart: nextTimelineStart,
+      }
       : ac
   );
 
@@ -358,6 +529,155 @@ function splitCaptionInPlace(doc, captionId, splitTime) {
   };
 }
 
+function trimSideVideoClipInPlace(doc, clipId, splitTime, side) {
+  const idx = (doc.clips || []).findIndex((c) => c.id === clipId);
+  if (idx < 0) return { project: doc, changed: false };
+
+  const clip = doc.clips[idx];
+  const tStart = Number(clip.timelineStart) || 0;
+  const dur = getClipDuration(clip);
+  const tEnd = tStart + dur;
+  const t = Number(splitTime);
+  if (t <= tStart + 0.15 || t >= tEnd - 0.15) {
+    return { project: doc, changed: false };
+  }
+
+  const splitSrc = r3((Number(clip.sourceStart) || 0) + (t - tStart));
+  const updatedClip =
+    side === 'left'
+      ? { ...clip, sourceStart: splitSrc, timelineStart: r3(t) }
+      : { ...clip, sourceEnd: splitSrc };
+
+  const nextClips = [...doc.clips];
+  nextClips[idx] = updatedClip;
+
+  let nextAudio = Array.isArray(doc.audioClips) ? [...doc.audioClips] : [];
+  const linkedIdx = nextAudio.findIndex((a) => a.linkedClipId === clipId);
+  if (linkedIdx >= 0) {
+    const ac = nextAudio[linkedIdx];
+    const speed = Math.max(0.25, Math.min(3, Number(ac.speed) || 1));
+    const aStart = Number(ac.timelineStart) || 0;
+    const aDur =
+      Math.max(0, (Number(ac.sourceEnd) || 0) - (Number(ac.sourceStart) || 0)) /
+      speed;
+    const aEnd = aStart + aDur;
+    if (t > aStart + 0.15 && t < aEnd - 0.15) {
+      const aSplitSrc = r3((Number(ac.sourceStart) || 0) + (t - aStart) * speed);
+      nextAudio[linkedIdx] =
+        side === 'left'
+          ? { ...ac, sourceStart: aSplitSrc, timelineStart: r3(t) }
+          : { ...ac, sourceEnd: aSplitSrc };
+    }
+  }
+
+  return {
+    project: { ...doc, clips: nextClips, audioClips: nextAudio },
+    changed: true,
+  };
+}
+
+function trimSideAudioClipInPlace(doc, audioClipId, splitTime, side) {
+  const list = Array.isArray(doc.audioClips) ? doc.audioClips : [];
+  const idx = list.findIndex((a) => a.id === audioClipId);
+  if (idx < 0) return { project: doc, changed: false };
+
+  const ac = list[idx];
+  const speed = Math.max(0.25, Math.min(3, Number(ac.speed) || 1));
+  const tStart = Number(ac.timelineStart) || 0;
+  const dur =
+    Math.max(0, (Number(ac.sourceEnd) || 0) - (Number(ac.sourceStart) || 0)) /
+    speed;
+  const tEnd = tStart + dur;
+  const t = Number(splitTime);
+  if (t <= tStart + 0.15 || t >= tEnd - 0.15) {
+    return { project: doc, changed: false };
+  }
+
+  const splitSrc = r3((Number(ac.sourceStart) || 0) + (t - tStart) * speed);
+  const nextAudio = [...list];
+  nextAudio[idx] =
+    side === 'left'
+      ? { ...ac, linkedClipId: null, sourceStart: splitSrc, timelineStart: r3(t) }
+      : { ...ac, linkedClipId: null, sourceEnd: splitSrc };
+
+  return { project: { ...doc, audioClips: nextAudio }, changed: true };
+}
+
+function trimSideOverlayInPlace(doc, overlayId, splitTime, side) {
+  const list = Array.isArray(doc.textOverlays) ? doc.textOverlays : [];
+  const idx = list.findIndex((o) => o.id === overlayId);
+  if (idx < 0) return { project: doc, changed: false };
+
+  const ov = list[idx];
+  const start = Number(ov.start) || 0;
+  const end = Number(ov.end) || 0;
+  const t = Number(splitTime);
+  if (t <= start + 0.15 || t >= end - 0.15) {
+    return { project: doc, changed: false };
+  }
+
+  const nextList = [...list];
+  nextList[idx] =
+    side === 'left' ? { ...ov, start: r3(t) } : { ...ov, end: r3(t) };
+
+  return { project: { ...doc, textOverlays: nextList }, changed: true };
+}
+
+function trimSideCaptionInPlace(doc, captionId, splitTime, side) {
+  const list = Array.isArray(doc.captions) ? doc.captions : [];
+  const idx = list.findIndex((c) => c.id === captionId);
+  if (idx < 0) return { project: doc, changed: false };
+
+  const cap = list[idx];
+  const start = Number(cap.start) || 0;
+  const end = Number(cap.end) || 0;
+  const t = Number(splitTime);
+  if (t <= start + 0.15 || t >= end - 0.15) {
+    return { project: doc, changed: false };
+  }
+
+  let nextText = cap.text;
+  let nextWords = Array.isArray(cap.words) ? cap.words : [];
+
+  if (nextWords.length >= 2) {
+    const kept =
+      side === 'left'
+        ? nextWords.filter((w) => Number(w.end) > t)
+        : nextWords.filter((w) => Number(w.start) < t);
+    if (kept.length > 0) {
+      nextWords = kept;
+      nextText = kept.map((w) => w.word).join(' ');
+    }
+  } else {
+    const tokens = String(cap.text || '').trim().split(/\s+/).filter(Boolean);
+    if (tokens.length >= 2) {
+      const ratio = (t - start) / Math.max(0.01, end - start);
+      const cut = Math.max(
+        1,
+        Math.min(tokens.length - 1, Math.round(tokens.length * ratio))
+      );
+      nextText =
+        side === 'left'
+          ? tokens.slice(cut).join(' ')
+          : tokens.slice(0, cut).join(' ');
+    }
+  }
+
+  const nextList = [...list];
+  nextList[idx] =
+    side === 'left'
+      ? { ...cap, start: r3(t), text: nextText, words: nextWords }
+      : { ...cap, end: r3(t), text: nextText, words: nextWords };
+
+  return {
+    project: {
+      ...doc,
+      captions: nextList.sort((a, b) => a.start - b.start),
+    },
+    changed: true,
+  };
+}
+
 export default function EditorPage() {
   const { projectId } = useParams();
   const navigate = useNavigate();
@@ -410,6 +730,9 @@ export default function EditorPage() {
   const [isExportOpen, setIsExportOpen] = useState(false);
   const [isCropModalOpen, setIsCropModalOpen] = useState(false);
   const [isFacecamModalOpen, setIsFacecamModalOpen] = useState(false);
+  const [isAiModalOpen, setIsAiModalOpen] = useState(
+    () => initialPanelState === 'captions' || initialPanelState === 'ai'
+  );
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
 
   const [reviewTarget, setReviewTarget] = useState(null);
@@ -652,12 +975,12 @@ export default function EditorPage() {
           nextCaptions = nextCaptions.map((cap) =>
             cap.id === targetId
               ? {
-                  ...cap,
-                  style: {
-                    ...(cap.style || {}),
-                    ...effectiveLocal,
-                  },
-                }
+                ...cap,
+                style: {
+                  ...(cap.style || {}),
+                  ...effectiveLocal,
+                },
+              }
               : cap
           );
         }
@@ -665,15 +988,15 @@ export default function EditorPage() {
         const nextSettings =
           globalKeys.length > 0
             ? {
-                ...(present.settings || {}),
-                ...(effectiveGlobal.templateId
-                  ? { captionStyle: effectiveGlobal.templateId }
-                  : {}),
-                captionTheme: {
-                  ...(present.settings?.captionTheme || {}),
-                  ...effectiveGlobal,
-                },
-              }
+              ...(present.settings || {}),
+              ...(effectiveGlobal.templateId
+                ? { captionStyle: effectiveGlobal.templateId }
+                : {}),
+              captionTheme: {
+                ...(present.settings?.captionTheme || {}),
+                ...effectiveGlobal,
+              },
+            }
             : present.settings;
 
         return {
@@ -728,6 +1051,7 @@ export default function EditorPage() {
     (assetId) => {
       if (!assetId) return;
       setIsPlaying(false);
+      deleteAssetFile(assetId, projectRef.current.id).catch(() => { });
       commitProject((prev) => {
         const nextAssets = { ...(prev.assets || {}) };
         delete nextAssets[assetId];
@@ -868,22 +1192,54 @@ export default function EditorPage() {
     [commitProject]
   );
 
-  // Live-update existing V2 Facecam mode/size/corner without creating duplicate clips
+  // Live-update existing V2 Facecam clip (or entire multi-scene group) without creating duplicates
   const handleUpdateFacecamLayout = useCallback(
-    ({ facecamClipId, sourceClipId = null, facecamConfig }) => {
-      if (!facecamClipId || !facecamConfig) return;
+    ({
+      facecamClipId = null,
+      sourceClipId = null,
+      facecamGroupId = null,
+      facecamConfig,
+    }) => {
+      if (!facecamConfig) return;
       const { facecamRect, gameplayRect } =
         buildFacecamLayoutRects(facecamConfig);
 
       setHistory((prev) => {
         const present = prev.present;
-        const targetFc = (present.clips || []).find(
-          (c) => c.id === facecamClipId
-        );
+        const allClips = present.clips || [];
+        const targetFc = facecamClipId
+          ? allClips.find((c) => c.id === facecamClipId)
+          : null;
+        const resolvedGroupId =
+          facecamGroupId || targetFc?.facecamGroupId || null;
         const parentId = sourceClipId || targetFc?.sourceClipId || null;
 
-        const nextClips = (present.clips || []).map((c) => {
-          if (c.id === facecamClipId) {
+        const nextClips = allClips.map((c) => {
+          // Multi-scene group update: keep non-facecam V1 segments 100% full-screen (zero black bars)
+          if (resolvedGroupId && c.facecamGroupId === resolvedGroupId) {
+            if (c.role === 'facecam') {
+              return {
+                ...c,
+                facecamConfig,
+                layerRect: facecamRect,
+              };
+            }
+            if (c.hasFacecamSegment) {
+              if (gameplayRect) {
+                return { ...c, layerRect: gameplayRect };
+              }
+              const { layerRect: _cleared, ...rest } = c;
+              return rest;
+            }
+            if (c.layerRect) {
+              const { layerRect: _cleared, ...rest } = c;
+              return rest;
+            }
+            return c;
+          }
+
+          // Legacy single-clip update
+          if (facecamClipId && c.id === facecamClipId) {
             return {
               ...c,
               role: 'facecam',
@@ -891,7 +1247,7 @@ export default function EditorPage() {
               layerRect: facecamRect,
             };
           }
-          if (parentId && c.id === parentId) {
+          if (!resolvedGroupId && parentId && c.id === parentId) {
             if (gameplayRect) {
               return { ...c, layerRect: gameplayRect };
             }
@@ -913,17 +1269,335 @@ export default function EditorPage() {
     []
   );
 
-  // Generate standalone Facecam MP4 asset & place/update on V2 (never spawns duplicate V3)
+  // Remove a single facecam clip or an entire multi-scene facecam group cleanly
+  const handleRemoveFacecam = useCallback(
+    (target) => {
+      setIsPlaying(false);
+      const isObj = target && typeof target === 'object';
+      const targetClipId = isObj ? target.clipId || null : target || null;
+      const explicitGroupId = isObj ? target.groupId || null : null;
+      const removeAllInGroup = isObj ? target.removeAll !== false : true;
+
+      commitProject((prev) => {
+        const allClips = prev.clips || [];
+        const removedClip = targetClipId
+          ? allClips.find((c) => c.id === targetClipId)
+          : null;
+        const groupId = explicitGroupId || removedClip?.facecamGroupId || null;
+
+        if (groupId && removeAllInGroup) {
+          const withoutGroupV2 = allClips.filter(
+            (c) => !(c.role === 'facecam' && c.facecamGroupId === groupId)
+          );
+          const restoredClips = restoreV1ForRemovedGroup(
+            withoutGroupV2,
+            groupId
+          );
+          return { ...prev, clips: restoredClips };
+        }
+
+        if (!targetClipId) return prev;
+        let remaining = allClips.filter((c) => c.id !== targetClipId);
+
+        if (removedClip?.role === 'facecam') {
+          if (groupId) {
+            const parentId = removedClip.sourceClipId;
+            if (parentId) {
+              remaining = remaining.map((c) => {
+                if (c.id !== parentId) return c;
+                const { layerRect: _lr, ...rest } = c;
+                return { ...rest, hasFacecamSegment: false };
+              });
+            }
+            const stillHasGroupFc = remaining.some(
+              (c) => c.role === 'facecam' && c.facecamGroupId === groupId
+            );
+            if (!stillHasGroupFc) {
+              remaining = restoreV1ForRemovedGroup(remaining, groupId);
+            }
+          } else {
+            const parentId = removedClip.sourceClipId;
+            const stillHasOtherFc = remaining.some(
+              (c) =>
+                c.role === 'facecam' &&
+                (!parentId || c.sourceClipId === parentId)
+            );
+            if (!stillHasOtherFc) {
+              remaining = remaining.map((c) => {
+                const isParent = parentId
+                  ? c.id === parentId
+                  : Boolean(c.layerRect) && c.role !== 'facecam';
+                if (!isParent || !c.layerRect) return c;
+                const { layerRect: _cleared, ...rest } = c;
+                return rest;
+              });
+            }
+          }
+        }
+
+        return { ...prev, clips: remaining };
+      });
+
+      if (targetClipId) {
+        setSelectedClipId((curr) => (curr === targetClipId ? null : curr));
+      }
+    },
+    [commitProject]
+  );
+
+  // Universal Facecam Generator:
+  // - If `scenes` are supplied: extracts standalone MP4s ONLY for overlay_facecam scenes
+  //   and splits V1 cleanly so fullscreen/multi-speaker/no-face scenes stay 100% clean.
+  // - If no `scenes` (manual single-box mode): creates or updates V2 in place.
   const handleGenerateFacecam = useCallback(
     async ({
       asset,
       sourceClip = null,
       existingFacecamClip = null,
-      box,
+      box = null,
+      scenes = null,
       facecamConfig = DEFAULT_FACECAM_CONFIG,
       placeOnTimeline = true,
     }) => {
-      if (!asset || !box) return null;
+      if (!asset) return null;
+
+      const { facecamRect, gameplayRect } =
+        buildFacecamLayoutRects(facecamConfig);
+
+      // --- PATH A: Universal Multi-Scene Segmented Generation ---
+      if (Array.isArray(scenes) && scenes.length > 0) {
+        const currentClips = projectRef.current.clips || [];
+        const oldGroupId =
+          sourceClip?.facecamGroupId ||
+          existingFacecamClip?.facecamGroupId ||
+          null;
+
+        const existingGroupV1 = oldGroupId
+          ? currentClips
+            .filter(
+              (c) => c.role !== 'facecam' && c.facecamGroupId === oldGroupId
+            )
+            .sort(
+              (a, b) =>
+                (Number(a.timelineStart) || 0) -
+                (Number(b.timelineStart) || 0)
+            )
+          : [];
+
+        const anchorV1 = existingGroupV1[0] || sourceClip || null;
+        const spanStart =
+          existingGroupV1.length > 0
+            ? Number(existingGroupV1[0].sourceStart ?? 0)
+            : sourceClip
+              ? Number(sourceClip.sourceStart ?? 0)
+              : 0;
+        const spanEnd =
+          existingGroupV1.length > 0
+            ? Number(
+              existingGroupV1[existingGroupV1.length - 1].sourceEnd ??
+              asset.duration ??
+              0
+            )
+            : sourceClip
+              ? Number(sourceClip.sourceEnd ?? asset.duration ?? 0)
+              : Number(asset.duration ?? 0);
+        const spanTimelineStart = anchorV1
+          ? Number(anchorV1.timelineStart ?? 0)
+          : r3(timelineTime);
+        const baseTrack = anchorV1 ? Number(anchorV1.trackIndex) || 0 : 0;
+        const baseTitle = anchorV1?.title || asset.name;
+
+        const segments = buildContiguousSceneSegments(
+          scenes,
+          spanStart,
+          spanEnd,
+          box
+        );
+        const facecamSegs = segments.filter((s) => s.needsFacecam);
+
+        if (facecamSegs.length === 0) {
+          // Cleanly clear any previously generated facecams if user disabled all scenes
+          if (oldGroupId || existingFacecamClip) {
+            handleRemoveFacecam({
+              clipId: existingFacecamClip?.id || null,
+              groupId: oldGroupId,
+              removeAll: true,
+            });
+          }
+          return {
+            asset: null,
+            createdAssets: [],
+            facecamCount: 0,
+            skippedCount: segments.length,
+          };
+        }
+
+        const extractedBySegIdx = new Map();
+        const createdAssets = [];
+        let fcCounter = 0;
+
+        for (let i = 0; i < segments.length; i++) {
+          const seg = segments[i];
+          if (!seg.needsFacecam) continue;
+          fcCounter += 1;
+
+          const createdAsset = await extractFacecamAsset(asset.assetId, {
+            box: seg.facecamBox || box,
+            projectId: projectRef.current.id,
+            name:
+              facecamSegs.length === 1
+                ? `Facecam - ${baseTitle}`
+                : `Facecam ${fcCounter} - ${baseTitle}`,
+            startTime: seg.start,
+            endTime: seg.end,
+            includeAudio: false,
+          });
+
+          extractedBySegIdx.set(i, createdAsset);
+          createdAssets.push(createdAsset);
+        }
+
+        const newGroupId = `fcgrp_${Date.now().toString(36)}`;
+        const replacedV1Ids = new Set(
+          existingGroupV1.length > 0
+            ? existingGroupV1.map((c) => c.id)
+            : sourceClip
+              ? [sourceClip.id]
+              : []
+        );
+
+        let firstNewFacecamId = null;
+
+        commitProject((prev) => {
+          let next = prev;
+          for (const created of createdAssets) {
+            next = registerAsset(next, created);
+          }
+
+          if (!placeOnTimeline) {
+            return next;
+          }
+
+          // Remove old clips from the replaced V1 / old facecam group
+          const preservedClips = (next.clips || []).filter((c) => {
+            if (replacedV1Ids.has(c.id)) return false;
+            if (oldGroupId && c.facecamGroupId === oldGroupId) return false;
+            if (existingFacecamClip && c.id === existingFacecamClip.id) {
+              return false;
+            }
+            if (
+              c.role === 'facecam' &&
+              c.sourceClipId &&
+              replacedV1Ids.has(c.sourceClipId)
+            ) {
+              return false;
+            }
+            return true;
+          });
+
+          // Keep audio continuous on A1 (unlink from split V1 ids so there are zero audio cuts)
+          const nextAudioClips = (next.audioClips || []).map((ac) =>
+            ac.linkedClipId && replacedV1Ids.has(ac.linkedClipId)
+              ? { ...ac, linkedClipId: null }
+              : ac
+          );
+
+          const generatedClips = [];
+          const tsTag = Date.now().toString(36);
+
+          segments.forEach((seg, idx) => {
+            const segTimelineStart = r3(
+              spanTimelineStart + (seg.start - spanStart)
+            );
+            const segDur = r3(Math.max(0.1, seg.end - seg.start));
+            const v1Id =
+              segments.length === 1 && anchorV1
+                ? anchorV1.id
+                : `clip_sc_${tsTag}_${idx + 1}`;
+
+            // Build V1 segment (only apply gameplayRect when this segment actually has a V2 facecam)
+            if (anchorV1) {
+              const v1Clip = {
+                id: v1Id,
+                assetId: asset.assetId,
+                title: baseTitle,
+                sourceStart: seg.start,
+                sourceEnd: seg.end,
+                timelineStart: segTimelineStart,
+                trackIndex: baseTrack,
+                volume: anchorV1.volume != null ? anchorV1.volume : 1,
+                muted: Boolean(anchorV1.muted),
+                facecamGroupId: newGroupId,
+                hasFacecamSegment: seg.needsFacecam,
+                sceneLayoutType: seg.layoutType,
+                ...(anchorV1.crop ? { crop: anchorV1.crop } : {}),
+                ...(seg.facecamBox ? { facecamBox: seg.facecamBox } : {}),
+                ...(seg.needsFacecam && gameplayRect
+                  ? { layerRect: gameplayRect }
+                  : {}),
+              };
+              generatedClips.push(v1Clip);
+            }
+
+            if (seg.needsFacecam) {
+              const fcAsset = extractedBySegIdx.get(idx);
+              if (!fcAsset) return;
+              const fcClipId = `clip_fc_${tsTag}_${idx + 1}`;
+              if (!firstNewFacecamId) firstNewFacecamId = fcClipId;
+
+              const actualDur = Number(fcAsset.duration) || segDur;
+              generatedClips.push({
+                id: fcClipId,
+                role: 'facecam',
+                facecamGroupId: newGroupId,
+                sourceClipId: anchorV1 ? v1Id : null,
+                assetId: fcAsset.assetId,
+                title: fcAsset.name,
+                sourceStart: 0,
+                sourceEnd: r3(Math.min(actualDur, segDur + 0.04)),
+                timelineStart: segTimelineStart,
+                trackIndex: baseTrack + 1,
+                volume: 0,
+                muted: true,
+                facecamBox: seg.facecamBox || box,
+                facecamConfig,
+                layerRect: facecamRect,
+              });
+            }
+          });
+
+          const shouldSwitchVertical =
+            !oldGroupId &&
+            !existingFacecamClip &&
+            facecamConfig.mode === 'split' &&
+            (next.settings?.aspectRatio || '16:9') === '16:9';
+
+          return {
+            ...next,
+            clips: [...preservedClips, ...generatedClips],
+            audioClips: nextAudioClips,
+            settings: shouldSwitchVertical
+              ? { ...(next.settings || {}), aspectRatio: '9:16' }
+              : next.settings,
+          };
+        });
+
+        if (firstNewFacecamId) {
+          selectOnlyClip(firstNewFacecamId);
+        }
+
+        const primary = createdAssets[0] || null;
+        return {
+          ...(primary || {}),
+          asset: primary,
+          createdAssets,
+          facecamCount: createdAssets.length,
+          skippedCount: segments.length - facecamSegs.length,
+        };
+      }
+
+      // --- PATH B: Manual Single-Box Generation / Re-Crop ---
+      if (!box) return null;
 
       const createdAsset = await extractFacecamAsset(asset.assetId, {
         box,
@@ -934,8 +1608,6 @@ export default function EditorPage() {
         includeAudio: false,
       });
 
-      const { facecamRect, gameplayRect } =
-        buildFacecamLayoutRects(facecamConfig);
       let finalFacecamClipId = existingFacecamClip?.id || null;
 
       commitProject((prev) => {
@@ -962,28 +1634,26 @@ export default function EditorPage() {
             existingFacecamClip &&
             nextClips.some((c) => c.id === existingFacecamClip.id)
           ) {
-            // Update existing V2 facecam clip in place
             nextClips = nextClips.map((c) =>
               c.id === existingFacecamClip.id
                 ? {
-                    ...c,
-                    role: 'facecam',
-                    sourceClipId: sourceClip?.id || c.sourceClipId || null,
-                    assetId: createdAsset.assetId,
-                    title: createdAsset.name,
-                    sourceStart: 0,
-                    sourceEnd: Number(createdAsset.duration) || 1,
-                    timelineStart: sourceClip
-                      ? Number(sourceClip.timelineStart ?? 0)
-                      : c.timelineStart,
-                    facecamBox: box,
-                    facecamConfig,
-                    layerRect: facecamRect,
-                  }
+                  ...c,
+                  role: 'facecam',
+                  sourceClipId: sourceClip?.id || c.sourceClipId || null,
+                  assetId: createdAsset.assetId,
+                  title: createdAsset.name,
+                  sourceStart: 0,
+                  sourceEnd: Number(createdAsset.duration) || 1,
+                  timelineStart: sourceClip
+                    ? Number(sourceClip.timelineStart ?? 0)
+                    : c.timelineStart,
+                  facecamBox: box,
+                  facecamConfig,
+                  layerRect: facecamRect,
+                }
                 : c
             );
           } else {
-            // Create single V2 facecam clip
             const baseTrack = sourceClip
               ? Number(sourceClip.trackIndex) || 0
               : 0;
@@ -1031,9 +1701,15 @@ export default function EditorPage() {
         selectOnlyClip(finalFacecamClipId);
       }
 
-      return createdAsset;
+      return {
+        ...createdAsset,
+        asset: createdAsset,
+        createdAssets: [createdAsset],
+        facecamCount: 1,
+        skippedCount: 0,
+      };
     },
-    [commitProject, timelineTime, selectOnlyClip]
+    [commitProject, timelineTime, selectOnlyClip, handleRemoveFacecam]
   );
 
   const appendHighlightClips = useCallback(
@@ -1050,15 +1726,15 @@ export default function EditorPage() {
         return;
       }
 
-      const [transcript, detection] = await Promise.all([
+      const [transcript, sceneAnalysis] = await Promise.all([
         syncCaptions
           ? getTranscript(asset.assetId).catch(() => null)
           : Promise.resolve(null),
         autoFacecam
-          ? detectVideoFacecam(asset, {
-              sampleStart: highlightList[0]?.start ?? 0,
-              sampleEnd: highlightList[0]?.end ?? asset.duration,
-            }).catch(() => null)
+          ? analyzeVideoFacecamScenes(asset, {
+            sampleStart: highlightList[0]?.start ?? 0,
+            sampleEnd: highlightList[0]?.end ?? asset.duration,
+          }).catch(() => null)
           : Promise.resolve(null),
       ]);
 
@@ -1083,12 +1759,12 @@ export default function EditorPage() {
         });
         next = updateClipTitle(next, rawAdded.id, hl.title || asset.name);
 
-        if (detection?.facecam) {
+        if (sceneAnalysis?.primaryFacecamBox) {
           next = {
             ...next,
             clips: next.clips.map((c) =>
               c.id === rawAdded.id
-                ? { ...c, facecamBox: detection.facecam }
+                ? { ...c, facecamBox: sceneAnalysis.primaryFacecamBox }
                 : c
             ),
           };
@@ -1120,21 +1796,21 @@ export default function EditorPage() {
 
             const mappedWords = Array.isArray(seg.words)
               ? seg.words
-                  .filter(
-                    (w) =>
-                      Number(w.end ?? 0) > cStart &&
-                      Number(w.start ?? 0) < cEnd &&
-                      String(w.word || '').trim().length > 0
-                  )
-                  .map((w) => ({
-                    word: String(w.word).trim(),
-                    start: r3(
-                      tStart + (Math.max(Number(w.start), cStart) - cStart)
-                    ),
-                    end: r3(
-                      tStart + (Math.min(Number(w.end), cEnd) - cStart)
-                    ),
-                  }))
+                .filter(
+                  (w) =>
+                    Number(w.end ?? 0) > cStart &&
+                    Number(w.start ?? 0) < cEnd &&
+                    String(w.word || '').trim().length > 0
+                )
+                .map((w) => ({
+                  word: String(w.word).trim(),
+                  start: r3(
+                    tStart + (Math.max(Number(w.start), cStart) - cStart)
+                  ),
+                  end: r3(
+                    tStart + (Math.min(Number(w.end), cEnd) - cStart)
+                  ),
+                }))
               : [];
 
             appendedCaptions.push({
@@ -1177,15 +1853,21 @@ export default function EditorPage() {
         setTimelineTime(Number(firstAddedClip.timelineStart) || 0);
       }
 
-      // If Auto Facecam was checked in AI Clips, extract a real standalone V2 facecam asset
-      if (autoFacecam && detection?.facecam && firstAddedClip) {
+      // Scene-aware Auto Facecam: only extracts V2 clips for true overlay_facecam scenes
+      if (
+        autoFacecam &&
+        sceneAnalysis?.hasAnyFacecam &&
+        Array.isArray(sceneAnalysis.scenes) &&
+        firstAddedClip
+      ) {
         handleGenerateFacecam({
           asset,
           sourceClip: firstAddedClip,
-          box: detection.facecam,
+          box: sceneAnalysis.primaryFacecamBox,
+          scenes: sceneAnalysis.scenes,
           facecamConfig: DEFAULT_FACECAM_CONFIG,
           placeOnTimeline: true,
-        }).catch(() => {});
+        }).catch(() => { });
       }
     },
     [selectOnlyClip, handleGenerateFacecam]
@@ -1335,6 +2017,88 @@ export default function EditorPage() {
     ]
   );
 
+  const handleTrimSideAtTime = useCallback(
+    (time, side) => {
+      setIsPlaying(false);
+      const t = Number(time);
+
+      setHistory((prev) => {
+        if (selectedAudioClipId) {
+          const res = trimSideAudioClipInPlace(
+            prev.present,
+            selectedAudioClipId,
+            t,
+            side
+          );
+          return res.changed ? pushHistory(prev, res.project) : prev;
+        }
+        if (selectedOverlayId) {
+          const res = trimSideOverlayInPlace(
+            prev.present,
+            selectedOverlayId,
+            t,
+            side
+          );
+          return res.changed ? pushHistory(prev, res.project) : prev;
+        }
+        if (selectedCaptionId) {
+          const res = trimSideCaptionInPlace(
+            prev.present,
+            selectedCaptionId,
+            t,
+            side
+          );
+          return res.changed ? pushHistory(prev, res.project) : prev;
+        }
+        if (selectedClipId) {
+          const res = trimSideVideoClipInPlace(
+            prev.present,
+            selectedClipId,
+            t,
+            side
+          );
+          return res.changed ? pushHistory(prev, res.project) : prev;
+        }
+
+        let next = prev.present;
+        let changed = false;
+
+        for (const clip of prev.present.clips || []) {
+          const res = trimSideVideoClipInPlace(next, clip.id, t, side);
+          if (res.changed) {
+            next = res.project;
+            changed = true;
+          }
+        }
+        for (const ac of prev.present.audioClips || []) {
+          if (ac.linkedClipId) continue;
+          const res = trimSideAudioClipInPlace(next, ac.id, t, side);
+          if (res.changed) {
+            next = res.project;
+            changed = true;
+          }
+        }
+        for (const ov of prev.present.textOverlays || []) {
+          const res = trimSideOverlayInPlace(next, ov.id, t, side);
+          if (res.changed) {
+            next = res.project;
+            changed = true;
+          }
+        }
+        for (const cap of prev.present.captions || []) {
+          const res = trimSideCaptionInPlace(next, cap.id, t, side);
+          if (res.changed) {
+            next = res.project;
+            changed = true;
+          }
+        }
+
+        return changed ? pushHistory(prev, next) : prev;
+      });
+    },
+    [selectedAudioClipId, selectedOverlayId, selectedCaptionId, selectedClipId]
+  );
+
   const handleTrimPreview = useCallback(
     (clipId, range) => {
       setIsPlaying(false);
@@ -1366,10 +2130,10 @@ export default function EditorPage() {
         audioClips:
           patch.timelineStart !== undefined
             ? (prev.present.audioClips || []).map((ac) =>
-                ac.linkedClipId === clipId
-                  ? { ...ac, timelineStart: patch.timelineStart }
-                  : ac
-              )
+              ac.linkedClipId === clipId
+                ? { ...ac, timelineStart: patch.timelineStart }
+                : ac
+            )
             : prev.present.audioClips || [],
       },
     }));
@@ -1388,10 +2152,10 @@ export default function EditorPage() {
       const nextAudioClips = (prev.present.audioClips || []).map((ac) =>
         ac.id === audioClipId
           ? {
-              ...ac,
-              ...patch,
-              ...(isDirectTimingEdit ? { linkedClipId: null } : {}),
-            }
+            ...ac,
+            ...patch,
+            ...(isDirectTimingEdit ? { linkedClipId: null } : {}),
+          }
           : ac
       );
 
@@ -1403,10 +2167,10 @@ export default function EditorPage() {
         nextClips = prev.present.clips.map((c) =>
           c.id === target.linkedClipId
             ? {
-                ...c,
-                ...(patch.volume !== undefined ? { volume: patch.volume } : {}),
-                ...(patch.muted !== undefined ? { muted: patch.muted } : {}),
-              }
+              ...c,
+              ...(patch.volume !== undefined ? { volume: patch.volume } : {}),
+              ...(patch.muted !== undefined ? { muted: patch.muted } : {}),
+            }
             : c
         );
       }
@@ -1436,42 +2200,25 @@ export default function EditorPage() {
 
   const handleDeleteClip = useCallback(
     (clipId) => {
+      const target = (projectRef.current.clips || []).find(
+        (c) => c.id === clipId
+      );
+      if (target?.role === 'facecam') {
+        handleRemoveFacecam({ clipId, removeAll: false });
+        return;
+      }
+
       setIsPlaying(false);
-      commitProject((prev) => {
-        const removed = (prev.clips || []).find((c) => c.id === clipId);
-        let remainingClips = (prev.clips || []).filter((c) => c.id !== clipId);
-
-        // If a Facecam clip is removed, restore its parent V1 clip back to full frame
-        if (removed?.role === 'facecam') {
-          const parentId = removed.sourceClipId;
-          const stillHasOtherFacecam = remainingClips.some(
-            (c) =>
-              c.role === 'facecam' &&
-              (!parentId || c.sourceClipId === parentId)
-          );
-          if (!stillHasOtherFacecam) {
-            remainingClips = remainingClips.map((c) => {
-              const isParent = parentId
-                ? c.id === parentId
-                : Boolean(c.layerRect) && c.role !== 'facecam';
-              if (!isParent || !c.layerRect) return c;
-              const { layerRect: _cleared, ...rest } = c;
-              return rest;
-            });
-          }
-        }
-
-        return {
-          ...prev,
-          clips: remainingClips,
-          audioClips: (prev.audioClips || []).filter(
-            (a) => a.linkedClipId !== clipId
-          ),
-        };
-      });
+      commitProject((prev) => ({
+        ...prev,
+        clips: (prev.clips || []).filter((c) => c.id !== clipId),
+        audioClips: (prev.audioClips || []).filter(
+          (a) => a.linkedClipId !== clipId
+        ),
+      }));
       setSelectedClipId((curr) => (curr === clipId ? null : curr));
     },
-    [commitProject]
+    [commitProject, handleRemoveFacecam]
   );
 
   const handleReplaceCaptions = useCallback(
@@ -1631,6 +2378,211 @@ export default function EditorPage() {
     handleDeleteCaption,
   ]);
 
+  const handleResetTimeline = useCallback(() => {
+    setIsPlaying(false);
+    commitProject((prev) => ({
+      ...prev,
+      clips: [],
+      audioClips: [],
+      captions: [],
+      textOverlays: [],
+    }));
+    clearSelections();
+    setTimelineTime(0);
+  }, [commitProject, clearSelections]);
+
+  const handleClearTrack = useCallback(
+    (section, laneIdx, kind = 'all') => {
+      setIsPlaying(false);
+      const targetLane = Number(laneIdx) || 0;
+
+      commitProject((prev) => {
+        if (section === 'V') {
+          const removedClips = (prev.clips || []).filter(
+            (c) => (Number(c.trackIndex) || 0) === targetLane
+          );
+          const removedIds = new Set(removedClips.map((c) => c.id));
+          const removedGroups = new Set(
+            removedClips
+              .filter((c) => c.role === 'facecam' && c.facecamGroupId)
+              .map((c) => c.facecamGroupId)
+          );
+
+          let remainingClips = (prev.clips || []).filter(
+            (c) => (Number(c.trackIndex) || 0) !== targetLane
+          );
+
+          for (const grpId of removedGroups) {
+            const stillHasFc = remainingClips.some(
+              (c) => c.role === 'facecam' && c.facecamGroupId === grpId
+            );
+            if (!stillHasFc) {
+              remainingClips = restoreV1ForRemovedGroup(remainingClips, grpId);
+            }
+          }
+
+          if (
+            removedClips.some((c) => c.role === 'facecam' && !c.facecamGroupId)
+          ) {
+            const stillHasAnyFc = remainingClips.some(
+              (c) => c.role === 'facecam'
+            );
+            if (!stillHasAnyFc) {
+              remainingClips = remainingClips.map((c) => {
+                if (!c.layerRect || c.role === 'facecam') return c;
+                const { layerRect: _lr, ...rest } = c;
+                return rest;
+              });
+            }
+          }
+
+          const remainingAudio = (prev.audioClips || []).filter(
+            (a) => !a.linkedClipId || !removedIds.has(a.linkedClipId)
+          );
+
+          return {
+            ...prev,
+            clips: remainingClips,
+            audioClips: remainingAudio,
+          };
+        }
+
+        if (section === 'A') {
+          return {
+            ...prev,
+            audioClips: (prev.audioClips || []).filter(
+              (a) => (Number(a.trackIndex) || 0) !== targetLane
+            ),
+          };
+        }
+
+        if (section === 'T') {
+          return {
+            ...prev,
+            captions:
+              kind === 'overlays'
+                ? prev.captions || []
+                : (prev.captions || []).filter(
+                  (c) => (Number(c.trackIndex) || 0) !== targetLane
+                ),
+            textOverlays:
+              kind === 'captions'
+                ? prev.textOverlays || []
+                : (prev.textOverlays || []).filter(
+                  (o) => (Number(o.trackIndex) || 0) !== targetLane
+                ),
+          };
+        }
+
+        return prev;
+      });
+
+      clearSelections();
+    },
+    [commitProject, clearSelections]
+  );
+
+  const handleToggleMuteTrack = useCallback(
+    (section, laneIdx) => {
+      const targetLane = Number(laneIdx) || 0;
+      commitProject((prev) => {
+        if (section === 'A') {
+          const laneAudio = (prev.audioClips || []).filter(
+            (a) => (Number(a.trackIndex) || 0) === targetLane
+          );
+          if (laneAudio.length === 0) return prev;
+          const nextMuted = !laneAudio.every((a) => Boolean(a.muted));
+          const linkedClipIds = new Set(
+            laneAudio.map((a) => a.linkedClipId).filter(Boolean)
+          );
+
+          return {
+            ...prev,
+            audioClips: (prev.audioClips || []).map((a) =>
+              (Number(a.trackIndex) || 0) === targetLane
+                ? { ...a, muted: nextMuted }
+                : a
+            ),
+            clips: (prev.clips || []).map((c) =>
+              linkedClipIds.has(c.id) ? { ...c, muted: nextMuted } : c
+            ),
+          };
+        }
+
+        if (section === 'V') {
+          const laneClips = (prev.clips || []).filter(
+            (c) => (Number(c.trackIndex) || 0) === targetLane
+          );
+          if (laneClips.length === 0) return prev;
+          const laneIds = new Set(laneClips.map((c) => c.id));
+          const linkedAudio = (prev.audioClips || []).filter(
+            (a) => a.linkedClipId && laneIds.has(a.linkedClipId)
+          );
+          const nextMuted =
+            linkedAudio.length > 0
+              ? !linkedAudio.every((a) => Boolean(a.muted))
+              : !laneClips.every((c) => Boolean(c.muted));
+
+          return {
+            ...prev,
+            clips: (prev.clips || []).map((c) =>
+              laneIds.has(c.id) ? { ...c, muted: nextMuted } : c
+            ),
+            audioClips: (prev.audioClips || []).map((a) =>
+              a.linkedClipId && laneIds.has(a.linkedClipId)
+                ? { ...a, muted: nextMuted }
+                : a
+            ),
+          };
+        }
+
+        return prev;
+      });
+    },
+    [commitProject]
+  );
+
+  const handleResetTrackEffects = useCallback(
+    (section, laneIdx) => {
+      const targetLane = Number(laneIdx) || 0;
+      commitProject((prev) => {
+        if (section === 'A') {
+          return {
+            ...prev,
+            audioClips: (prev.audioClips || []).map((a) =>
+              (Number(a.trackIndex) || 0) === targetLane
+                ? {
+                  ...a,
+                  volume: 1,
+                  muted: false,
+                  speed: 1,
+                  preservePitch: true,
+                  fadeIn: 0,
+                  fadeOut: 0,
+                  compressor: { enabled: false, preset: 'off' },
+                }
+                : a
+            ),
+          };
+        }
+
+        if (section === 'V') {
+          return {
+            ...prev,
+            clips: (prev.clips || []).map((c) => {
+              if ((Number(c.trackIndex) || 0) !== targetLane) return c;
+              const { crop: _cleared, ...rest } = c;
+              return rest;
+            }),
+          };
+        }
+
+        return prev;
+      });
+    },
+    [commitProject]
+  );
+
   useEffect(() => {
     const total = getMaxTimelineDuration(
       activeProject.clips,
@@ -1649,7 +2601,7 @@ export default function EditorPage() {
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        handleSave().catch(() => {});
+        handleSave().catch(() => { });
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
@@ -1729,6 +2681,10 @@ export default function EditorPage() {
         setSnapEnabled((s) => !s);
       } else if (e.key.toLowerCase() === 's') {
         handleSplitAtTime(timelineTime);
+      } else if (e.key.toLowerCase() === 'q') {
+        handleTrimSideAtTime(timelineTime, 'left');
+      } else if (e.key.toLowerCase() === 'w') {
+        handleTrimSideAtTime(timelineTime, 'right');
       } else if (e.key === 'Escape') {
         clearSelections();
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
@@ -1782,12 +2738,19 @@ export default function EditorPage() {
       setIsFacecamModalOpen(true);
       return;
     }
+    if (panelId === 'ai') {
+      setIsPlaying(false);
+      setIsCropModalOpen(false);
+      setIsFacecamModalOpen(false);
+      setIsAiModalOpen(true);
+      return;
+    }
     setActivePanel((current) => (current === panelId ? null : panelId));
   };
 
   const activeRailItem = RAIL_ITEMS.find(
     (item) =>
-      item.id === activePanel && item.id !== 'crop' && item.id !== 'facecam'
+      item.id === activePanel && item.id !== 'crop' && item.id !== 'facecam' && item.id !== 'ai'
   );
 
   if (isLoadingProject) {
@@ -1842,13 +2805,12 @@ export default function EditorPage() {
             className="h-7 px-2 rounded-lg bg-transparent hover:bg-interactive focus:bg-interactive border border-transparent focus:border-border-strong font-display text-[13px] font-semibold text-text-primary w-52 truncate focus:outline-none"
           />
           <span
-            className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
-              saveError
-                ? 'text-status-error border-status-error/40 bg-red-500/10'
-                : isDirty
-                  ? 'text-amber-400 border-amber-400/30 bg-amber-400/10'
-                  : 'text-text-muted border-border-subtle bg-elevated'
-            }`}
+            className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${saveError
+              ? 'text-status-error border-status-error/40 bg-red-500/10'
+              : isDirty
+                ? 'text-amber-400 border-amber-400/30 bg-amber-400/10'
+                : 'text-text-muted border-border-subtle bg-elevated'
+              }`}
             title={saveError || undefined}
           >
             {saveError ? 'Save Error' : isDirty ? 'Unsaved' : 'Saved'}
@@ -1886,11 +2848,10 @@ export default function EditorPage() {
                 key={ratio}
                 type="button"
                 onClick={() => updateProjectSettings({ aspectRatio: ratio })}
-                className={`px-2 py-0.5 rounded-md text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${
-                  aspectRatio === ratio
-                    ? 'bg-white text-[#09090b] font-semibold'
-                    : 'text-text-secondary hover:text-text-primary'
-                }`}
+                className={`px-2 py-0.5 rounded-md text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${aspectRatio === ratio
+                  ? 'bg-white text-[#09090b] font-semibold'
+                  : 'text-text-secondary hover:text-text-primary'
+                  }`}
               >
                 {ratio}
               </button>
@@ -1912,7 +2873,7 @@ export default function EditorPage() {
             variant="secondary"
             size="compact"
             disabled={isSaving || !isDirty}
-            onClick={() => handleSave().catch(() => {})}
+            onClick={() => handleSave().catch(() => { })}
             title="Save project (Ctrl+S)"
           >
             {isSaving ? (
@@ -1963,11 +2924,10 @@ export default function EditorPage() {
                 type="button"
                 onClick={() => handleRailClick(id)}
                 title={`${label}${id === 'crop' || id === 'facecam' ? ' (open tool)' : isActive ? ' (click to collapse)' : ''}`}
-                className={`relative w-9 h-9 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
-                  isActive
-                    ? 'bg-white text-[#09090b]'
-                    : 'text-text-secondary hover:text-text-primary hover:bg-white/[0.06]'
-                }`}
+                className={`relative w-9 h-9 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${isActive
+                  ? 'bg-white text-[#09090b]'
+                  : 'text-text-secondary hover:text-text-primary hover:bg-white/[0.06]'
+                  }`}
               >
                 <Icon size={16} strokeWidth={1.8} />
               </button>
@@ -2128,6 +3088,8 @@ export default function EditorPage() {
           if (ac) selectOnlyAudio(ac.id);
         }}
         onSplitAtTime={handleSplitAtTime}
+        onSplitLeftAtTime={(t) => handleTrimSideAtTime(t, 'left')}
+        onSplitRightAtTime={(t) => handleTrimSideAtTime(t, 'right')}
         onSplitVideoClip={handleSplitVideoClip}
         onSplitAudioClip={handleSplitAudioClip}
         onSplitCaption={handleSplitCaption}
@@ -2135,6 +3097,12 @@ export default function EditorPage() {
         onTrimPreview={handleTrimPreview}
         onTrimCommit={handleTrimCommit}
         onDeleteSelected={handleDeleteSelected}
+        showCaptions={showCaptions}
+        onToggleShowCaptions={() => setShowCaptions((v) => !v)}
+        onResetTimeline={handleResetTimeline}
+        onClearTrack={handleClearTrack}
+        onToggleMuteTrack={handleToggleMuteTrack}
+        onResetTrackEffects={handleResetTrackEffects}
       />
 
       <ExportModal
@@ -2162,7 +3130,38 @@ export default function EditorPage() {
         onClose={() => setIsFacecamModalOpen(false)}
         onGenerateFacecam={handleGenerateFacecam}
         onUpdateFacecamLayout={handleUpdateFacecamLayout}
-        onRemoveFacecam={handleDeleteClip}
+        onRemoveFacecam={handleRemoveFacecam}
+      />
+
+      <AiFeaturesModal
+        isOpen={isAiModalOpen}
+        onClose={() => setIsAiModalOpen(false)}
+        activeSubTab={aiSubTab}
+        onChangeSubTab={setAiSubTab}
+        assets={videoAssets}
+        activeAssetId={activeAssetId}
+        timelineClips={activeProject.clips}
+        onReviewHighlight={handleReviewHighlight}
+        onAddHighlight={handleAddHighlight}
+        onAddAllHighlights={handleAddAllHighlights}
+        project={activeProject}
+        timelineTime={timelineTime}
+        selectedCaptionId={selectedCaptionId}
+        showCaptions={showCaptions}
+        captionSync={captionSync}
+        onChangeCaptionSync={handleChangeCaptionSync}
+        onToggleShowCaptions={() => setShowCaptions((v) => !v)}
+        onSelectCaption={selectOnlyCaption}
+        onSeek={(nextTime) => {
+          setIsPlaying(false);
+          setTimelineTime(nextTime);
+        }}
+        onReplaceCaptions={handleReplaceCaptions}
+        onUpdateCaption={handleUpdateCaption}
+        onAddCaption={handleAddCaption}
+        onDeleteCaption={handleDeleteCaption}
+        onPatchCaptionStyle={handlePatchCaptionStyle}
+        onResetCaptionStyleOverride={handleResetCaptionStyleOverride}
       />
 
       <ShortcutsModal

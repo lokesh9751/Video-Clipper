@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Columns2,
   Film,
+  Layers,
   Loader2,
   Maximize2,
   PictureInPicture2,
@@ -12,11 +13,14 @@ import {
   ScanFace,
   Sparkles,
   Trash2,
+  User,
+  Users,
+  VideoOff,
   X,
 } from 'lucide-react';
 import { Button } from '@/components/common/Button';
 import { resolveMediaUrl } from '@/services/assetsApi';
-import { detectVideoFacecam } from '@/utils/facecamDetector';
+import { analyzeVideoFacecamScenes } from '@/utils/facecamDetector';
 
 export const DEFAULT_FACECAM_BOX = {
   x: 0.01,
@@ -69,12 +73,43 @@ const PIP_CORNERS = [
   { id: 'br', label: 'Bottom Right' },
 ];
 
+const SCENE_LAYOUT_META = {
+  overlay_facecam: {
+    label: 'Overlay Facecam',
+    icon: ScanFace,
+    badgeClass:
+      'bg-amber-400/15 border-amber-400/35 text-amber-200',
+  },
+  single_speaker_full: {
+    label: 'Full Speaker',
+    icon: User,
+    badgeClass: 'bg-sky-400/15 border-sky-400/35 text-sky-200',
+  },
+  multi_speaker: {
+    label: 'Multi-Speaker',
+    icon: Users,
+    badgeClass: 'bg-purple-400/15 border-purple-400/35 text-purple-200',
+  },
+  no_face: {
+    label: 'No Face',
+    icon: VideoOff,
+    badgeClass: 'bg-white/8 border-white/15 text-text-muted',
+  },
+};
+
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
 }
 
 function r4(n) {
   return Math.round(Number(n || 0) * 10000) / 10000;
+}
+
+function formatShortTime(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 }
 
 /**
@@ -173,7 +208,7 @@ export function buildFacecamLayoutRects(rawConfig = {}) {
   };
 }
 
-function FacecamRegionBox({ box, containerRef, onChange }) {
+function FacecamRegionBox({ box, containerRef, onChange, label = 'Facecam Area' }) {
   const startDrag = (e, kind) => {
     e.stopPropagation();
     e.preventDefault();
@@ -258,7 +293,7 @@ function FacecamRegionBox({ box, containerRef, onChange }) {
       className="absolute border-2 border-amber-400 bg-amber-400/15 rounded-md cursor-grab active:cursor-grabbing select-none touch-none"
     >
       <span className="absolute -top-5 left-0 px-1.5 py-0.5 rounded bg-black/85 text-[10px] font-semibold text-amber-300 whitespace-nowrap pointer-events-none">
-        Facecam Area
+        {label}
       </span>
       <div
         onPointerDown={(e) => startDrag(e, 'nw')}
@@ -295,37 +330,109 @@ export function FacecamModal({
 
   const clips = Array.isArray(project?.clips) ? project.clips : [];
 
-  // Resolve the main source clip (V1 gameplay) and any already-generated Facecam clip (V2)
-  const { sourceClip, existingFacecamClip } = useMemo(() => {
+  // Resolve source V1 clip (or multi-scene group span) and linked V2 facecam(s)
+  const {
+    sourceClip,
+    existingFacecamClip,
+    activeGroupId,
+    groupFacecamCount,
+    spanStart,
+    spanEnd,
+  } = useMemo(() => {
+    let baseClip = null;
+    let linkedFc = null;
+    let groupId = selectedClip?.facecamGroupId || null;
+
     if (selectedClip?.role === 'facecam') {
-      const parent =
+      linkedFc = selectedClip;
+      baseClip =
         clips.find((c) => c.id === selectedClip.sourceClipId) ||
-        clips.find((c) => c.role !== 'facecam' && (Number(c.trackIndex) || 0) === 0) ||
+        (groupId
+          ? clips.find((c) => c.role !== 'facecam' && c.facecamGroupId === groupId)
+          : null) ||
+        clips.find(
+          (c) => c.role !== 'facecam' && (Number(c.trackIndex) || 0) === 0
+        ) ||
         null;
-      return { sourceClip: parent, existingFacecamClip: selectedClip };
+    } else {
+      baseClip =
+        selectedClip ||
+        clips.find((c) => c.role !== 'facecam') ||
+        clips[0] ||
+        null;
+
+      if (!groupId && baseClip?.facecamGroupId) {
+        groupId = baseClip.facecamGroupId;
+      }
+
+      if (groupId) {
+        linkedFc =
+          clips.find(
+            (c) => c.role === 'facecam' && c.facecamGroupId === groupId
+          ) || null;
+      } else if (baseClip) {
+        linkedFc =
+          clips.find(
+            (c) =>
+              c.role === 'facecam' &&
+              (c.sourceClipId === baseClip.id ||
+                (!c.sourceClipId &&
+                  Math.abs(
+                    (Number(c.timelineStart) || 0) -
+                      (Number(baseClip.timelineStart) || 0)
+                  ) < 0.25))
+          ) || null;
+      }
     }
 
-    const baseClip =
-      selectedClip ||
-      clips.find((c) => c.role !== 'facecam') ||
-      clips[0] ||
-      null;
+    const groupV1s = groupId
+      ? clips
+          .filter((c) => c.role !== 'facecam' && c.facecamGroupId === groupId)
+          .sort(
+            (a, b) =>
+              (Number(a.timelineStart) || 0) - (Number(b.timelineStart) || 0)
+          )
+      : [];
 
-    const linkedFc = baseClip
-      ? clips.find(
-          (c) =>
-            c.role === 'facecam' &&
-            (c.sourceClipId === baseClip.id ||
-              (!c.sourceClipId &&
-                Math.abs(
-                  (Number(c.timelineStart) || 0) -
-                    (Number(baseClip.timelineStart) || 0)
-                ) < 0.25))
-        ) || null
-      : null;
+    const groupFcs = groupId
+      ? clips.filter(
+          (c) => c.role === 'facecam' && c.facecamGroupId === groupId
+        )
+      : linkedFc
+        ? [linkedFc]
+        : [];
 
-    return { sourceClip: baseClip, existingFacecamClip: linkedFc };
-  }, [clips, selectedClip]);
+    const anchorV1 = groupV1s[0] || baseClip;
+    const targetAssetObj = anchorV1
+      ? project?.assets?.[anchorV1.assetId]
+      : fallbackAsset;
+
+    const sStart =
+      groupV1s.length > 0
+        ? Number(groupV1s[0].sourceStart ?? 0)
+        : anchorV1
+          ? Number(anchorV1.sourceStart ?? 0)
+          : 0;
+    const sEnd =
+      groupV1s.length > 0
+        ? Number(
+            groupV1s[groupV1s.length - 1].sourceEnd ??
+              targetAssetObj?.duration ??
+              0
+          )
+        : anchorV1
+          ? Number(anchorV1.sourceEnd ?? targetAssetObj?.duration ?? 0)
+          : Number(targetAssetObj?.duration ?? 0);
+
+    return {
+      sourceClip: anchorV1,
+      existingFacecamClip: linkedFc,
+      activeGroupId: groupId,
+      groupFacecamCount: groupFcs.length,
+      spanStart: sStart,
+      spanEnd: sEnd,
+    };
+  }, [clips, selectedClip, project?.assets, fallbackAsset]);
 
   const targetAsset = sourceClip
     ? project?.assets?.[sourceClip.assetId]
@@ -334,18 +441,46 @@ export function FacecamModal({
   const [faceBox, setFaceBox] = useState(DEFAULT_FACECAM_BOX);
   const [config, setConfig] = useState(DEFAULT_FACECAM_CONFIG);
   const [placeOnTimeline, setPlaceOnTimeline] = useState(true);
+  const [analyzedScenes, setAnalyzedScenes] = useState([]);
+  const [selectedSceneId, setSelectedSceneId] = useState(null);
+  const [detectorSummary, setDetectorSummary] = useState('');
   const [isScanning, setIsScanning] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
   const [error, setError] = useState(null);
 
   const isBusy = isScanning || isGenerating;
+  const hasExistingFacecam = Boolean(existingFacecamClip || groupFacecamCount > 0);
+
+  const selectedScene = useMemo(
+    () => analyzedScenes.find((s) => s.id === selectedSceneId) || null,
+    [analyzedScenes, selectedSceneId]
+  );
+
+  const enabledSceneCount = useMemo(
+    () =>
+      analyzedScenes.filter((s) => s.hasFacecam && s.enabled !== false).length,
+    [analyzedScenes]
+  );
+
+  const seekPreviewVideo = (timeSec) => {
+    const v = videoRef.current;
+    if (!v) return;
+    try {
+      v.currentTime = Math.max(0, Number(timeSec) || 0);
+    } catch {
+      // ignore until metadata loads
+    }
+  };
 
   // Hydrate modal controls whenever opened or target clip changes
   useEffect(() => {
     if (!isOpen) return;
     setError(null);
     setStatusMessage('');
+    setAnalyzedScenes([]);
+    setSelectedSceneId(null);
+    setDetectorSummary('');
 
     if (existingFacecamClip?.facecamBox) {
       setFaceBox(existingFacecamClip.facecamBox);
@@ -363,7 +498,7 @@ export function FacecamModal({
     } else {
       setConfig(DEFAULT_FACECAM_CONFIG);
     }
-  }, [isOpen, existingFacecamClip?.id, sourceClip?.id]);
+  }, [isOpen, existingFacecamClip?.id, sourceClip?.id, activeGroupId]);
 
   useEffect(() => {
     if (!isOpen) return undefined;
@@ -379,17 +514,12 @@ export function FacecamModal({
     const v = videoRef.current;
     if (!v || !targetAsset) return undefined;
 
-    const sampleTime = sourceClip
-      ? Number(sourceClip.sourceStart || 0) + 0.5
-      : Math.min(2, Number(targetAsset.duration || 0) * 0.2);
+    const sampleTime =
+      spanEnd > spanStart + 0.5
+        ? spanStart + 0.5
+        : Math.min(2, Number(targetAsset.duration || 0) * 0.2);
 
-    const seekSample = () => {
-      try {
-        v.currentTime = sampleTime;
-      } catch {
-        // ignore
-      }
-    };
+    const seekSample = () => seekPreviewVideo(sampleTime);
 
     if (v.readyState >= 1) {
       seekSample();
@@ -398,92 +528,202 @@ export function FacecamModal({
       return () => v.removeEventListener('loadedmetadata', seekSample);
     }
     return undefined;
-  }, [isOpen, targetAsset?.assetId, sourceClip?.id, sourceClip?.sourceStart]);
+  }, [isOpen, targetAsset?.assetId, spanStart, spanEnd]);
 
   if (!isOpen) return null;
 
-  // Updates local config AND immediately updates existing V2 facecam layout on timeline
+  // Live updates existing V2 facecam (or whole multi-scene group) without creating duplicates
   const patchConfig = (patch) => {
     const next = { ...config, ...patch };
     setConfig(next);
 
-    if (existingFacecamClip && onUpdateFacecamLayout) {
+    if (hasExistingFacecam && onUpdateFacecamLayout) {
       onUpdateFacecamLayout({
-        facecamClipId: existingFacecamClip.id,
-        sourceClipId: sourceClip?.id || existingFacecamClip.sourceClipId || null,
+        facecamClipId: existingFacecamClip?.id || null,
+        sourceClipId: sourceClip?.id || existingFacecamClip?.sourceClipId || null,
+        facecamGroupId: activeGroupId,
         facecamConfig: next,
       });
     }
   };
 
-  const handleAutoDetectOnly = async () => {
+  const runSceneScan = async () => {
+    const analysis = await analyzeVideoFacecamScenes(targetAsset, {
+      sampleStart: spanStart,
+      sampleEnd: spanEnd > spanStart + 0.1 ? spanEnd : targetAsset.duration,
+    });
+
+    const rawScenes = Array.isArray(analysis?.scenes) ? analysis.scenes : [];
+    const hydratedScenes = rawScenes.map((sc) => ({
+      ...sc,
+      enabled: Boolean(sc.hasFacecam),
+      facecamBox: sc.facecamBox || null,
+    }));
+
+    setAnalyzedScenes(hydratedScenes);
+    setDetectorSummary(
+      analysis?.sceneDetector && analysis?.detector
+        ? `${analysis.sceneDetector} · ${analysis.detector}`
+        : ''
+    );
+
+    const firstFc = hydratedScenes.find((s) => s.hasFacecam && s.facecamBox);
+    if (firstFc) {
+      setFaceBox(firstFc.facecamBox);
+      setSelectedSceneId(firstFc.id);
+      seekPreviewVideo((firstFc.start + firstFc.end) / 2);
+    } else if (hydratedScenes.length > 0) {
+      setSelectedSceneId(hydratedScenes[0].id);
+      seekPreviewVideo((hydratedScenes[0].start + hydratedScenes[0].end) / 2);
+    }
+
+    return { analysis, scenes: hydratedScenes };
+  };
+
+  const handleSmartScanOnly = async () => {
     if (!targetAsset || isBusy) return;
     setIsScanning(true);
     setError(null);
-    setStatusMessage('Facecam detect ho raha hai...');
+    setStatusMessage('Scenes & faces analyze ho rahe hain...');
 
     try {
-      const detected = await detectVideoFacecam(targetAsset, {
-        sampleStart: sourceClip?.sourceStart ?? 0,
-        sampleEnd: sourceClip?.sourceEnd ?? targetAsset.duration,
-      });
+      const { scenes } = await runSceneScan();
+      const fcCount = scenes.filter((s) => s.hasFacecam).length;
+      const skipped = scenes.length - fcCount;
 
-      if (detected?.facecam) {
-        setFaceBox(detected.facecam);
+      if (fcCount > 0) {
         setStatusMessage(
-          detected.detected
-            ? `Facecam mil gaya (${Math.round((detected.confidence || 0.75) * 100)}% confidence). Box adjust kar sakte ho ya seedha Generate dabao.`
-            : 'Clear webcam corner nahi mila — default top-left box laga diya hai, manually drag karke set kar lo.'
+          `${scenes.length} scenes mile: ${fcCount} Overlay Facecam active, ${skipped} Full/Multi/No-Face skipped. Review karke Generate dabao.`
+        );
+      } else {
+        setStatusMessage(
+          `${scenes.length} scenes scan hue — kisi bhi scene mein corner overlay facecam nahi mila (video already full-speaker / multi-speaker hai). Kisi scene par manually checkbox tick kar sakte ho.`
         );
       }
     } catch (err) {
-      setError(err.message || 'Facecam detection fail ho gaya.');
+      setError(err.message || 'Scene facecam analysis fail ho gaya.');
       setStatusMessage('');
     } finally {
       setIsScanning(false);
     }
   };
 
-  const handleGenerate = async ({ autoDetectFirst = false } = {}) => {
+  const handleSelectSceneRow = (sc) => {
+    setSelectedSceneId(sc.id);
+    if (sc.facecamBox) {
+      setFaceBox(sc.facecamBox);
+    }
+    seekPreviewVideo((sc.start + sc.end) / 2);
+  };
+
+  const handleToggleSceneEnabled = (sceneId) => {
+    setAnalyzedScenes((prev) =>
+      prev.map((sc) => {
+        if (sc.id !== sceneId) return sc;
+        const nextEnabled = !(sc.hasFacecam && sc.enabled !== false);
+        return {
+          ...sc,
+          hasFacecam: nextEnabled,
+          enabled: nextEnabled,
+          facecamBox: nextEnabled ? sc.facecamBox || { ...faceBox } : sc.facecamBox,
+        };
+      })
+    );
+  };
+
+  const handleBoxChange = (nextBox) => {
+    setFaceBox(nextBox);
+    if (selectedSceneId) {
+      setAnalyzedScenes((prev) =>
+        prev.map((sc) =>
+          sc.id === selectedSceneId && sc.hasFacecam && sc.enabled !== false
+            ? { ...sc, facecamBox: nextBox }
+            : sc
+        )
+      );
+    }
+  };
+
+  const handleSmartGenerate = async () => {
     if (!targetAsset || isBusy) return;
     setIsGenerating(true);
     setError(null);
     setStatusMessage('');
 
     try {
-      let boxToExtract = faceBox;
+      let scenesToUse = analyzedScenes;
+      let primaryBox = faceBox;
 
-      if (autoDetectFirst) {
-        setStatusMessage('Facecam detect ho raha hai...');
-        const detected = await detectVideoFacecam(targetAsset, {
-          sampleStart: sourceClip?.sourceStart ?? 0,
-          sampleEnd: sourceClip?.sourceEnd ?? targetAsset.duration,
-        });
-        if (detected?.facecam) {
-          boxToExtract = detected.facecam;
-          setFaceBox(detected.facecam);
+      if (scenesToUse.length === 0) {
+        setStatusMessage('Scenes analyze ho rahe hain (PySceneDetect + YuNet)...');
+        const scanned = await runSceneScan();
+        scenesToUse = scanned.scenes;
+        if (scanned.analysis?.primaryFacecamBox) {
+          primaryBox = scanned.analysis.primaryFacecamBox;
         }
       }
 
-      setStatusMessage(
-        existingFacecamClip
-          ? 'Naya facecam asset crop karke V2 update ho raha hai...'
-          : 'Facecam crop hoke standalone MP4 asset ban raha hai...'
+      const activeScenes = scenesToUse.filter(
+        (s) => s.hasFacecam && s.enabled !== false
       );
 
-      const createdAsset = await onGenerateFacecam?.({
+      if (activeScenes.length === 0) {
+        setStatusMessage(
+          'Koi overlay facecam scene selected nahi hai — V2 generate nahi kiya gaya taaki fullscreen/multi-speaker shots clean rahein.'
+        );
+        return;
+      }
+
+      setStatusMessage(
+        `${activeScenes.length} facecam ${activeScenes.length === 1 ? 'scene' : 'scenes'} crop hoke standalone MP4 ban rahe hain...`
+      );
+
+      const res = await onGenerateFacecam?.({
         asset: targetAsset,
         sourceClip,
         existingFacecamClip,
-        box: boxToExtract,
+        box: primaryBox,
+        scenes: scenesToUse,
         facecamConfig: config,
         placeOnTimeline,
       });
 
+      const createdCount = Number(res?.facecamCount ?? (res ? 1 : 0));
+      const skippedCount = Number(res?.skippedCount ?? 0);
+
       setStatusMessage(
-        createdAsset
-          ? `Facecam asset "${createdAsset.name}" ready hai${placeOnTimeline ? ' (V2 par set ho gaya — upar se mode kabhi bhi change kar sakte ho).' : ' (Media Bin mein add ho gaya).'}`
-          : 'Facecam asset ban gaya.'
+        `Done! ${createdCount} smart facecam ${createdCount === 1 ? 'segment' : 'segments'} ready (${skippedCount} non-facecam scenes automatically clean rakhe gaye).`
+      );
+    } catch (err) {
+      setError(err.message || 'Smart facecam generate nahi ho paya.');
+      setStatusMessage('');
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  const handleManualSingleBoxGenerate = async () => {
+    if (!targetAsset || isBusy) return;
+    setIsGenerating(true);
+    setError(null);
+    setStatusMessage('Selected box poore clip par crop ho raha hai...');
+
+    try {
+      const res = await onGenerateFacecam?.({
+        asset: targetAsset,
+        sourceClip,
+        existingFacecamClip,
+        box: faceBox,
+        scenes: null,
+        facecamConfig: config,
+        placeOnTimeline,
+      });
+
+      const name = res?.asset?.name || res?.name;
+      setStatusMessage(
+        name
+          ? `Manual facecam asset "${name}" ready hai.`
+          : 'Manual facecam asset ready hai.'
       );
     } catch (err) {
       setError(err.message || 'Facecam asset generate nahi ho paya.');
@@ -492,6 +732,13 @@ export function FacecamModal({
       setIsGenerating(false);
     }
   };
+
+  const activeBoxToShow =
+    selectedScene && selectedScene.hasFacecam && selectedScene.enabled !== false
+      ? selectedScene.facecamBox || faceBox
+      : !selectedScene
+        ? faceBox
+        : null;
 
   return (
     <div
@@ -503,23 +750,25 @@ export function FacecamModal({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[860px] max-h-[90vh] rounded-2xl bg-[#111114] border border-white/10 shadow-[var(--shadow-overlay)] overflow-hidden flex flex-col"
+        className="w-full max-w-[920px] max-h-[90vh] rounded-2xl bg-[#111114] border border-white/10 shadow-[var(--shadow-overlay)] overflow-hidden flex flex-col"
       >
         {/* Header */}
         <header className="h-12 px-5 border-b border-border-subtle flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <ScanFace size={16} className="text-amber-300 shrink-0" />
             <h2 className="font-display text-[15px] font-semibold tracking-tight text-text-primary">
-              Facecam
+              Smart Facecam
             </h2>
             <span className="h-3.5 w-px bg-border-default" />
             <span className="text-[12px] text-text-muted truncate flex items-center gap-1.5">
               <Film size={12} className="shrink-0" />
               {sourceClip?.title || targetAsset?.name || 'No clip selected'}
             </span>
-            {existingFacecamClip && (
+            {hasExistingFacecam && (
               <span className="px-2 py-0.5 rounded-full bg-amber-400/15 border border-amber-400/35 text-[10px] font-semibold text-amber-200 shrink-0">
-                Active on V{(Number(existingFacecamClip.trackIndex) || 1) + 1}
+                {groupFacecamCount > 1
+                  ? `${groupFacecamCount} V2 Segments`
+                  : `Active on V${(Number(existingFacecamClip?.trackIndex) || 1) + 1}`}
               </span>
             )}
           </div>
@@ -536,36 +785,36 @@ export function FacecamModal({
         </header>
 
         {/* Body */}
-        <div className="flex-1 min-h-0 overflow-y-auto p-5 grid grid-cols-1 lg:grid-cols-[1.2fr_1fr] gap-5">
-          {/* Left: Source Video + Draggable Facecam Region */}
+        <div className="flex-1 min-h-0 overflow-y-auto p-5 grid grid-cols-1 lg:grid-cols-[1.25fr_1fr] gap-5">
+          {/* Left: Video Frame + Yellow Box + Scene Breakdown */}
           <div className="flex flex-col gap-3">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[12px] font-medium text-text-secondary">
-                1. Facecam region select ya auto-detect karo
+                1. Smart Scene Scan ya manual box set karo
               </span>
               <Button
                 variant="secondary"
                 size="compact"
                 disabled={!targetAsset || isBusy}
-                onClick={handleAutoDetectOnly}
+                onClick={handleSmartScanOnly}
               >
                 {isScanning ? (
                   <Loader2 size={12} className="animate-spin" />
                 ) : (
-                  <ScanFace size={12} />
+                  <Layers size={12} />
                 )}
-                {isScanning ? 'Detecting...' : 'Auto-Detect Box'}
+                {isScanning ? 'Scanning Scenes...' : 'Smart Scan Scenes'}
               </Button>
             </div>
 
-            <div className="rounded-xl bg-[#070709] border border-border-subtle p-3 flex items-center justify-center min-h-[260px]">
+            <div className="rounded-xl bg-[#070709] border border-border-subtle p-3 flex items-center justify-center min-h-[240px]">
               {targetAsset ? (
                 <div
                   ref={frameBoxRef}
                   style={{
                     aspectRatio: `${targetAsset.width || 16} / ${targetAsset.height || 9}`,
                   }}
-                  className="relative w-full max-h-[340px] rounded-lg overflow-hidden bg-black border border-white/15"
+                  className="relative w-full max-h-[300px] rounded-lg overflow-hidden bg-black border border-white/15"
                 >
                   <video
                     key={targetAsset.assetId}
@@ -577,11 +826,24 @@ export function FacecamModal({
                     className="w-full h-full object-cover pointer-events-none opacity-90"
                   />
 
-                  <FacecamRegionBox
-                    box={faceBox}
-                    containerRef={frameBoxRef}
-                    onChange={setFaceBox}
-                  />
+                  {activeBoxToShow ? (
+                    <FacecamRegionBox
+                      box={activeBoxToShow}
+                      containerRef={frameBoxRef}
+                      onChange={handleBoxChange}
+                      label={
+                        selectedScene
+                          ? `${formatShortTime(selectedScene.start)}–${formatShortTime(selectedScene.end)} Facecam`
+                          : 'Facecam Area'
+                      }
+                    />
+                  ) : (
+                    selectedScene && (
+                      <div className="pointer-events-none absolute inset-x-3 bottom-3 px-2.5 py-1.5 rounded-lg bg-black/80 border border-white/15 text-[11px] text-text-secondary text-center">
+                        Facecam skipped on this scene ({SCENE_LAYOUT_META[selectedScene.layoutType]?.label || 'Clean'}) — stays full-screen on V1
+                      </div>
+                    )
+                  )}
                 </div>
               ) : (
                 <div className="text-[12px] text-text-muted">
@@ -590,22 +852,87 @@ export function FacecamModal({
               )}
             </div>
 
-            <p className="text-[11px] text-text-muted leading-snug">
-              Yellow box ko drag/resize karke exact facecam area set karo. Generate karne par is area ka ek alag standalone MP4 asset Media Bin mein ban jayega.
-            </p>
+            {/* Detected Scenes Interactive List */}
+            {analyzedScenes.length > 0 ? (
+              <div className="rounded-xl bg-canvas border border-border-subtle p-2.5 flex flex-col gap-2">
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-[11px] font-semibold text-text-primary">
+                    Detected Scenes ({enabledSceneCount}/{analyzedScenes.length} facecam)
+                  </span>
+                  {detectorSummary && (
+                    <span className="text-[10px] text-text-muted">
+                      {detectorSummary}
+                    </span>
+                  )}
+                </div>
+
+                <div className="max-h-[168px] overflow-y-auto flex flex-col gap-1 pr-0.5">
+                  {analyzedScenes.map((sc) => {
+                    const meta =
+                      SCENE_LAYOUT_META[sc.layoutType] ||
+                      SCENE_LAYOUT_META.no_face;
+                    const Icon = meta.icon;
+                    const isChecked = Boolean(
+                      sc.hasFacecam && sc.enabled !== false
+                    );
+                    const isSelected = sc.id === selectedSceneId;
+
+                    return (
+                      <div
+                        key={sc.id}
+                        onClick={() => handleSelectSceneRow(sc)}
+                        className={`px-2 py-1.5 rounded-lg border flex items-center justify-between gap-2 text-[11px] cursor-pointer transition-colors ${
+                          isSelected
+                            ? 'bg-elevated border-white/40 text-white'
+                            : 'bg-[#0c0c0f] border-border-subtle text-text-secondary hover:border-white/20'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            disabled={isBusy}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={() => handleToggleSceneEnabled(sc.id)}
+                            title="Include facecam on this scene"
+                            className="accent-amber-400 h-3.5 w-3.5 cursor-pointer shrink-0"
+                          />
+                          <span className="tabular-nums font-medium text-text-primary shrink-0">
+                            {formatShortTime(sc.start)}–{formatShortTime(sc.end)}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded border text-[10px] font-medium inline-flex items-center gap-1 truncate ${meta.badgeClass}`}
+                          >
+                            <Icon size={10} className="shrink-0" />
+                            {meta.label}
+                          </span>
+                        </div>
+
+                        <span className="text-[10px] text-text-muted tabular-nums shrink-0">
+                          {isChecked ? 'V2 On' : 'Clean V1'}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <p className="text-[11px] text-text-muted leading-snug">
+                <strong>Smart Scene-Aware</strong> mode har shot ko analyze karega — sirf corner/edge webcam wale scenes par V2 banega, aur fullscreen speaker, multi-cam calls, ya loading screens automatically clean rahenge.
+              </p>
+            )}
           </div>
 
-          {/* Right: Facecam Mode + Mode Controls + Generate Action */}
+          {/* Right: Facecam Mode + Controls + Generate Actions */}
           <div className="flex flex-col gap-4">
-            {/* Step 2: Facecam Mode Picker */}
             <div className="flex flex-col gap-2">
               <div className="flex items-center justify-between">
                 <span className="text-[12px] font-medium text-text-secondary">
                   2. Facecam mode chuno
                 </span>
-                {existingFacecamClip && (
+                {hasExistingFacecam && (
                   <span className="text-[10px] font-medium text-emerald-300">
-                    Live updates V{(Number(existingFacecamClip.trackIndex) || 1) + 1}
+                    Live updates V2
                   </span>
                 )}
               </div>
@@ -638,7 +965,6 @@ export function FacecamModal({
               </div>
             </div>
 
-            {/* Mode-Specific Controls */}
             {config.mode === 'split' && (
               <div className="rounded-xl bg-canvas border border-border-subtle p-3 flex flex-col gap-1.5">
                 <div className="flex items-center justify-between text-[11px]">
@@ -764,9 +1090,9 @@ export function FacecamModal({
               </div>
             )}
 
-            {/* Step 3: Generate / Re-Generate Facecam Asset */}
+            {/* Step 3: Smart Scene-Aware vs Manual Single-Box Generate */}
             <div className="rounded-xl bg-canvas border border-amber-400/25 p-3.5 flex flex-col gap-2.5 mt-auto">
-              {!existingFacecamClip && (
+              {!hasExistingFacecam && (
                 <label className="flex items-center gap-2 text-[11px] text-text-secondary cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -775,64 +1101,51 @@ export function FacecamModal({
                     onChange={(e) => setPlaceOnTimeline(e.target.checked)}
                     className="accent-amber-400 h-3.5 w-3.5 cursor-pointer"
                   />
-                  Auto-place facecam asset on V2 track
+                  Auto-place smart facecam segments on V2
                 </label>
               )}
 
-              {!existingFacecamClip ? (
-                <>
-                  <Button
-                    variant="primary"
-                    size="standard"
-                    disabled={!targetAsset || isBusy}
-                    onClick={() => handleGenerate({ autoDetectFirst: true })}
-                    className="w-full justify-center"
-                  >
-                    {isGenerating ? (
-                      <>
-                        <Loader2 size={14} className="animate-spin" />
-                        Generating Facecam...
-                      </>
-                    ) : (
-                      <>
-                        <Sparkles size={14} />
-                        Auto-Detect &amp; Generate Facecam
-                      </>
-                    )}
-                  </Button>
+              <Button
+                variant="primary"
+                size="standard"
+                disabled={!targetAsset || isBusy}
+                onClick={handleSmartGenerate}
+                className="w-full justify-center"
+              >
+                {isGenerating ? (
+                  <>
+                    <Loader2 size={14} className="animate-spin" />
+                    Generating Smart Facecam...
+                  </>
+                ) : analyzedScenes.length > 0 ? (
+                  <>
+                    <Sparkles size={14} />
+                    Generate {enabledSceneCount} Selected Facecam{' '}
+                    {enabledSceneCount === 1 ? 'Scene' : 'Scenes'}
+                  </>
+                ) : hasExistingFacecam ? (
+                  <>
+                    <RefreshCw size={13} />
+                    Re-Scan Scenes &amp; Update Facecam
+                  </>
+                ) : (
+                  <>
+                    <Sparkles size={14} />
+                    Auto-Scan Scenes &amp; Generate Facecam
+                  </>
+                )}
+              </Button>
 
-                  <Button
-                    variant="secondary"
-                    size="compact"
-                    disabled={!targetAsset || isBusy}
-                    onClick={() => handleGenerate({ autoDetectFirst: false })}
-                    className="w-full justify-center"
-                  >
-                    <ScanFace size={12} />
-                    Generate from Selected Box
-                  </Button>
-                </>
-              ) : (
-                <Button
-                  variant="secondary"
-                  size="standard"
-                  disabled={!targetAsset || isBusy}
-                  onClick={() => handleGenerate({ autoDetectFirst: false })}
-                  className="w-full justify-center"
-                >
-                  {isGenerating ? (
-                    <>
-                      <Loader2 size={14} className="animate-spin" />
-                      Re-generating Facecam...
-                    </>
-                  ) : (
-                    <>
-                      <RefreshCw size={13} />
-                      Re-Crop &amp; Update Facecam Asset
-                    </>
-                  )}
-                </Button>
-              )}
+              <Button
+                variant="secondary"
+                size="compact"
+                disabled={!targetAsset || isBusy}
+                onClick={handleManualSingleBoxGenerate}
+                className="w-full justify-center"
+              >
+                <ScanFace size={12} />
+                Apply Manual Box to Whole Clip
+              </Button>
 
               {statusMessage && !error && (
                 <div className="rounded-lg bg-emerald-500/10 border border-emerald-500/30 p-2 text-[11px] text-emerald-200 flex items-start gap-1.5">
@@ -859,18 +1172,24 @@ export function FacecamModal({
 
         {/* Footer */}
         <footer className="px-5 py-3 border-t border-border-subtle bg-[#0d0d10] flex items-center justify-between gap-2 shrink-0">
-          {existingFacecamClip && onRemoveFacecam ? (
+          {hasExistingFacecam && onRemoveFacecam ? (
             <Button
               variant="danger"
               size="compact"
               disabled={isBusy}
               onClick={() => {
-                onRemoveFacecam(existingFacecamClip.id);
+                onRemoveFacecam({
+                  clipId: existingFacecamClip?.id || null,
+                  groupId: activeGroupId,
+                  removeAll: true,
+                });
                 onClose?.();
               }}
             >
               <Trash2 size={12} />
-              Remove Facecam
+              {groupFacecamCount > 1
+                ? `Remove All ${groupFacecamCount} Facecams`
+                : 'Remove Facecam'}
             </Button>
           ) : (
             <span />

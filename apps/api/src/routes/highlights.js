@@ -2,13 +2,13 @@ import { Router } from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
 import { pool } from '../database/db.js';
-import {
-  requestHighlights,
-  requestTranscription,
-} from '../services/aiClient.js';
+import { requestTranscription } from '../services/aiClient.js';
 
 const router = Router();
 const UPLOADS_DIR = path.resolve(import.meta.dirname, '../../uploads');
+const AI_SERVICE_URL = (
+  process.env.AI_SERVICE_URL || 'http://127.0.0.1:8000'
+).replace(/\/+$/, '');
 
 function parseJsonColumn(value, fallback) {
   if (!value) return fallback;
@@ -70,33 +70,47 @@ router.post('/:assetId', async (req, res) => {
     minDuration = 10,
     maxDuration = 45,
     maxHighlights = 5,
-    modelSize = 'base',
+    modelSize = 'auto',
     language = null,
     force = false,
   } = req.body || {};
 
-  const config = {
-    targetDuration: Number(targetDuration) || 25,
-    minDuration: Number(minDuration) || 10,
-    maxDuration: Number(maxDuration) || 45,
-    maxHighlights: Number(maxHighlights) || 5,
-  };
-
   try {
     await ensureHighlightsTable();
 
-    if (!force) {
-      const [cached] = await pool.query(
-        'SELECT * FROM asset_highlights WHERE asset_id = ?',
-        [assetId]
-      );
-      if (cached.length > 0) {
-        return res.json({
-          result: mapHighlightsRow(cached[0]),
-          cached: true,
-        });
-      }
+    const [cached] = await pool.query(
+      'SELECT * FROM asset_highlights WHERE asset_id = ?',
+      [assetId]
+    );
+
+    if (!force && cached.length > 0) {
+      return res.json({
+        result: mapHighlightsRow(cached[0]),
+        cached: true,
+      });
     }
+
+    // On Re-Analyze (force: true), pass previous ranges so AI finds fresh moments
+    let excludeRanges = [];
+    let nextVariation = 0;
+    if (force && cached.length > 0) {
+      const prevRow = mapHighlightsRow(cached[0]);
+      nextVariation = (Number(prevRow.config?.variation) || 0) + 1;
+      excludeRanges = (prevRow.highlights || [])
+        .map((h) => ({
+          start: Number(h.start) || 0,
+          end: Number(h.end) || 0,
+        }))
+        .filter((r) => r.end > r.start + 0.5);
+    }
+
+    const config = {
+      targetDuration: Number(targetDuration) || 25,
+      minDuration: Number(minDuration) || 10,
+      maxDuration: Number(maxDuration) || 45,
+      maxHighlights: Number(maxHighlights) || 5,
+      variation: nextVariation,
+    };
 
     const [assetRows] = await pool.query(
       'SELECT asset_id, filename, has_audio FROM assets WHERE asset_id = ?',
@@ -121,7 +135,6 @@ router.post('/:assetId', async (req, res) => {
         .json({ error: 'Source video file is missing on disk.' });
     }
 
-    // Load cached transcript or auto-transcribe & cache it first
     let segments = [];
     const [txRows] = await pool.query(
       'SELECT segments_json FROM asset_transcripts WHERE asset_id = ?',
@@ -154,11 +167,37 @@ router.post('/:assetId', async (req, res) => {
       );
     }
 
-    const aiResult = await requestHighlights({
-      filePath: fullPath,
-      segments,
-      ...config,
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 120000);
+    let aiRes;
+    try {
+      aiRes = await fetch(`${AI_SERVICE_URL}/highlights`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          filePath: fullPath,
+          segments,
+          targetDuration: config.targetDuration,
+          minDuration: config.minDuration,
+          maxDuration: config.maxDuration,
+          maxHighlights: config.maxHighlights,
+          excludeRanges,
+          variation: nextVariation,
+        }),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const aiResult = await aiRes.json().catch(() => null);
+    if (!aiRes.ok) {
+      throw new Error(
+        aiResult?.detail ||
+          aiResult?.error ||
+          `AI highlight detection failed (${aiRes.status}).`
+      );
+    }
 
     await pool.query(
       `INSERT INTO asset_highlights (asset_id, config_json, audio_analyzed, highlights_json)

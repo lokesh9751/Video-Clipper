@@ -354,30 +354,53 @@ function normalizeWordsForCompare(str) {
     .trim();
 }
 
+function round3(n) {
+  return Math.round(Number(n || 0) * 1000) / 1000;
+}
+
+function extractRealWordTimestamps(caption) {
+  if (!caption || !Array.isArray(caption.words) || caption.words.length === 0) {
+    return null;
+  }
+
+  const fallbackStart = Math.max(0, Number(caption.start ?? 0));
+  const cleanWords = caption.words
+    .map((w) => {
+      const word = String(w?.word || '').trim();
+      if (!word) return null;
+      const ws = Math.max(0, Number(w.start ?? fallbackStart));
+      let we = Math.max(ws + 0.03, Number(w.end ?? ws + 0.18));
+      // Guard against abnormally stretched single-word timestamps (> 2.2s)
+      if (we - ws > 2.2) {
+        we = ws + 0.65;
+      }
+      return {
+        word,
+        start: round3(ws),
+        end: round3(we),
+      };
+    })
+    .filter(Boolean);
+
+  if (cleanWords.length === 0) return null;
+
+  const joined = normalizeWordsForCompare(
+    cleanWords.map((w) => w.word).join(' ')
+  );
+  if (joined !== normalizeWordsForCompare(caption.text)) {
+    return null;
+  }
+
+  return cleanWords;
+}
+
 export function getCaptionWords(caption) {
   if (!caption || !String(caption.text || '').trim()) return [];
-  const start = Number(caption.start ?? 0);
+  const start = Math.max(0, Number(caption.start ?? 0));
   const end = Math.max(start + 0.05, Number(caption.end ?? start + 0.5));
 
-  if (Array.isArray(caption.words) && caption.words.length > 0) {
-    const cleanWords = caption.words
-      .map((w) => ({
-        word: String(w.word || '').trim(),
-        start: Number(w.start ?? start),
-        end: Number(w.end ?? end),
-      }))
-      .filter((w) => w.word.length > 0);
-
-    const joined = normalizeWordsForCompare(
-      cleanWords.map((w) => w.word).join(' ')
-    );
-    if (
-      cleanWords.length > 0 &&
-      joined === normalizeWordsForCompare(caption.text)
-    ) {
-      return cleanWords;
-    }
-  }
+  const realWords = extractRealWordTimestamps(caption);
+  if (realWords) return realWords;
 
   const tokens = String(caption.text || '')
     .trim()
@@ -396,39 +419,58 @@ export function getCaptionWords(caption) {
     cursor = wEnd;
     return {
       word: token,
-      start: Math.round(wStart * 1000) / 1000,
-      end: Math.round(wEnd * 1000) / 1000,
+      start: round3(wStart),
+      end: round3(wEnd),
     };
   });
 }
 
 /**
- * Splits long multi-sentence captions into short punchy parts (e.g. 3–6 words)
- * while preserving exact word-level timestamps for Voice Sync.
+ * Splits captions into clean chunks (e.g. 3-6 words) and clamps every chunk's
+ * end time tightly to its actual spoken words so captions never freeze across
+ * silences, scene cuts, or speaker changes.
  */
 export function chunkCaptionsByMaxWords(captions = [], maxWords = 4) {
-  const limit = Number(maxWords) || 0;
-  if (limit <= 0 || !Array.isArray(captions) || captions.length === 0) {
+  if (!Array.isArray(captions) || captions.length === 0) {
     return captions;
   }
 
-  const round3 = (n) => Math.round(Number(n || 0) * 1000) / 1000;
+  const limit = Number(maxWords) || 0;
   const out = [];
   let seq = 1;
 
   for (const cap of captions) {
-    const words = getCaptionWords(cap);
-    if (words.length <= limit) {
-      out.push(cap);
-      continue;
-    }
+    const rawText = String(cap?.text || '').trim();
+    if (!rawText) continue;
 
+    const capStart = Math.max(0, Number(cap.start ?? 0));
+    const capEnd = Math.max(capStart + 0.08, Number(cap.end ?? capStart + 0.5));
+
+    const realWords = extractRealWordTimestamps(cap);
+    const hasRealWords = Boolean(realWords);
+    const words = realWords || getCaptionWords(cap);
+    if (words.length === 0) continue;
+
+    const pauseThreshold = limit > 0 ? 0.75 : 1.1;
     const groups = [];
     let current = [];
 
     for (let i = 0; i < words.length; i++) {
       const w = words[i];
       current.push(w);
+
+      const nextW = i < words.length - 1 ? words[i + 1] : null;
+      const pauseAfter =
+        hasRealWords && nextW ? Number(nextW.start) - Number(w.end) : 0;
+      const hitPause = pauseAfter >= pauseThreshold;
+
+      if (limit <= 0) {
+        if (hitPause) {
+          groups.push(current);
+          current = [];
+        }
+        continue;
+      }
 
       const endsSentence = /[.!?]$/.test(w.word);
       const endsClause = /[,;:]$/.test(w.word);
@@ -439,8 +481,11 @@ export function chunkCaptionsByMaxWords(captions = [], maxWords = 4) {
         (endsSentence && current.length >= 2) ||
         (endsClause && current.length >= Math.max(2, limit - 1));
 
-      // Avoid leaving a single-word orphan at the end if we can fold it in cleanly
-      if ((hitLimit || naturalBreak) && !(remaining === 1 && current.length <= limit)) {
+      if (
+        hitPause ||
+        ((hitLimit || naturalBreak) &&
+          !(remaining === 1 && current.length <= limit))
+      ) {
         groups.push(current);
         current = [];
       }
@@ -450,35 +495,50 @@ export function chunkCaptionsByMaxWords(captions = [], maxWords = 4) {
       groups.push(current);
     }
 
-    const capStart = Number(cap.start ?? 0);
-    const capEnd = Math.max(capStart + 0.05, Number(cap.end ?? capStart + 0.5));
+    // Guard against runaway synthetic durations (when no word timestamps exist)
+    const maxSyntheticDur = Math.max(2.6, words.length * 1.2);
+    const effectiveCapEnd =
+      !hasRealWords && capEnd - capStart > maxSyntheticDur + 2.5
+        ? round3(capStart + maxSyntheticDur)
+        : capEnd;
 
     groups.forEach((grp, idx) => {
       const isFirst = idx === 0;
       const isLast = idx === groups.length - 1;
       const nextGrp = !isLast ? groups[idx + 1] : null;
 
-      const partStart = isFirst ? capStart : Number(grp[0].start ?? capStart);
-      let partEnd = isLast
-        ? capEnd
-        : Number(grp[grp.length - 1].end ?? partStart + 0.2);
+      const grpStart = Number(grp[0].start ?? capStart);
+      const grpEnd = Number(grp[grp.length - 1].end ?? grpStart + 0.2);
 
-      // Bridge tiny gaps between parts of the same spoken sentence so captions don't blink
+      // With real word timestamps, hug the actual spoken word span tightly
+      const partStart = hasRealWords
+        ? Math.max(capStart, grpStart)
+        : isFirst
+          ? capStart
+          : grpStart;
+
+      let partEnd = hasRealWords
+        ? Math.min(capEnd, grpEnd + 0.16)
+        : isLast
+          ? effectiveCapEnd
+          : grpEnd;
+
+      // Bridge tiny gaps (< 0.16s) between adjacent chunks of the same sentence
       if (nextGrp) {
         const nextStart = Number(nextGrp[0].start ?? partEnd);
-        if (nextStart >= partEnd && nextStart - partEnd < 0.14) {
+        if (nextStart >= partEnd && nextStart - partEnd < 0.16) {
           partEnd = nextStart;
         } else if (partEnd > nextStart) {
           partEnd = nextStart;
         }
       }
 
-      const safeStart = round3(Math.max(capStart, partStart));
-      const safeEnd = round3(Math.max(safeStart + 0.08, Math.min(capEnd, partEnd)));
+      const safeStart = round3(Math.max(0, partStart));
+      const safeEnd = round3(Math.max(safeStart + 0.08, partEnd));
 
       out.push({
         ...cap,
-        id: `${cap.id}_p${seq++}`,
+        id: groups.length === 1 ? cap.id : `${cap.id}_p${seq++}`,
         start: safeStart,
         end: safeEnd,
         text: grp.map((w) => w.word).join(' '),
@@ -491,5 +551,15 @@ export function chunkCaptionsByMaxWords(captions = [], maxWords = 4) {
     });
   }
 
-  return out.sort((a, b) => Number(a.start) - Number(b.start));
+  out.sort((a, b) => Number(a.start) - Number(b.start));  
+
+  // Final chronological non-overlap safety pass across all captions
+  for (let i = 0; i < out.length - 1; i++) {
+    const nxtStart = Number(out[i + 1].start);
+    if (Number(out[i].end) > nxtStart) {
+      out[i].end = round3(Math.max(Number(out[i].start) + 0.08, nxtStart));
+    }
+  }
+
+  return out;
 }

@@ -1,4 +1,8 @@
-import { detectAssetFacecam, resolveMediaUrl } from '@/services/assetsApi';
+import {
+  analyzeAssetFacecamScenes,
+  detectAssetFacecam,
+  resolveMediaUrl,
+} from '@/services/assetsApi';
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
@@ -64,7 +68,10 @@ function loadVideoForScan(url) {
   });
 }
 
-async function detectFacecamInBrowser(asset, { sampleStart = 0, sampleEnd = null } = {}) {
+async function detectFacecamInBrowser(
+  asset,
+  { sampleStart = 0, sampleEnd = null } = {}
+) {
   const url = resolveMediaUrl(asset.url);
   const video = await loadVideoForScan(url);
 
@@ -133,7 +140,6 @@ async function detectFacecamInBrowser(asset, { sampleStart = 0, sampleEnd = null
     video.load();
   }
 
-  // 1. Prefer hardware-accelerated FaceDetector detections if available
   if (nativeFaces.length > 0) {
     let bestCluster = [];
     for (const cand of nativeFaces) {
@@ -158,7 +164,7 @@ async function detectFacecamInBrowser(asset, { sampleStart = 0, sampleEnd = null
     );
 
     const boxW = Math.max(0.24, avg.w * 2.6);
-    const boxH = Math.max(0.30, avg.h * 2.4);
+    const boxH = Math.max(0.3, avg.h * 2.4);
     const box = clampBox(
       avg.x + avg.w / 2 - boxW / 2,
       avg.y + avg.h * 0.42 - boxH * 0.44,
@@ -177,7 +183,6 @@ async function detectFacecamInBrowser(asset, { sampleStart = 0, sampleEnd = null
     };
   }
 
-  // 2. Multi-frame YCbCr skin + static-webcam-zone heuristic
   if (framePixels.length > 0) {
     const pixelCount = cw * ch;
     const skinMap = new Float32Array(pixelCount);
@@ -209,12 +214,12 @@ async function detectFacecamInBrowser(asset, { sampleStart = 0, sampleEnd = null
     }
 
     const zones = [
-      { x: 0.0, y: 0.0, w: 0.28, h: 0.36 },   // Top-left
-      { x: 0.0, y: 0.62, w: 0.28, h: 0.38 },  // Bottom-left
-      { x: 0.72, y: 0.0, w: 0.28, h: 0.36 },  // Top-right
-      { x: 0.72, y: 0.62, w: 0.28, h: 0.38 }, // Bottom-right
-      { x: 0.0, y: 0.28, w: 0.28, h: 0.38 },  // Mid-left
-      { x: 0.72, y: 0.28, w: 0.28, h: 0.38 }, // Mid-right
+      { x: 0.0, y: 0.0, w: 0.28, h: 0.36 },
+      { x: 0.0, y: 0.62, w: 0.28, h: 0.38 },
+      { x: 0.72, y: 0.0, w: 0.28, h: 0.36 },
+      { x: 0.72, y: 0.62, w: 0.28, h: 0.38 },
+      { x: 0.0, y: 0.28, w: 0.28, h: 0.38 },
+      { x: 0.72, y: 0.28, w: 0.28, h: 0.38 },
     ];
 
     let bestScore = -1;
@@ -269,7 +274,12 @@ async function detectFacecamInBrowser(asset, { sampleStart = 0, sampleEnd = null
 
     if (bestZone && bestScore >= 0.24) {
       const z = bestZone.zone;
-      const refined = clampBox(bestZone.cx - z.w / 2, bestZone.cy - z.h / 2, z.w, z.h);
+      const refined = clampBox(
+        bestZone.cx - z.w / 2,
+        bestZone.cy - z.h / 2,
+        z.w,
+        z.h
+      );
       return {
         detected: true,
         confidence: Math.round(clamp(bestScore, 0.42, 0.85) * 100) / 100,
@@ -294,9 +304,7 @@ async function detectFacecamInBrowser(asset, { sampleStart = 0, sampleEnd = null
 }
 
 /**
- * Hybrid Auto-Facecam detector:
- * 1. Tries backend AI endpoint first (when dev:ai + dev:api are updated)
- * 2. Automatically falls back to instant in-browser multi-frame canvas analysis
+ * Single-box facecam detector (backend AI first, browser fallback).
  */
 export async function detectVideoFacecam(asset, opts = {}) {
   if (!asset) {
@@ -309,8 +317,68 @@ export async function detectVideoFacecam(asset, opts = {}) {
       return backend;
     }
   } catch {
-    // Seamlessly fall back to in-browser frame scanner (never throws 404 Not Found)
+    // Seamlessly fall back to in-browser frame scanner
   }
 
   return detectFacecamInBrowser(asset, opts);
+}
+
+/**
+ * Universal Scene-Aware Facecam Analyzer:
+ * 1. Calls backend PySceneDetect + YuNet 4-way scene classifier
+ * 2. Falls back to single-window browser detection if AI service is unavailable
+ */
+export async function analyzeVideoFacecamScenes(
+  asset,
+  { sampleStart = null, sampleEnd = null } = {}
+) {
+  if (!asset) {
+    throw new Error('Select a video clip first.');
+  }
+
+  try {
+    const analysis = await analyzeAssetFacecamScenes(asset.assetId, {
+      startTime: sampleStart,
+      endTime: sampleEnd,
+    });
+    if (analysis && Array.isArray(analysis.scenes)) {
+      return analysis;
+    }
+  } catch {
+    // Fall back to browser scan wrapped as a single scene
+  }
+
+  const start = Math.max(0, Number(sampleStart ?? 0));
+  const end =
+    sampleEnd != null && Number(sampleEnd) > start + 0.1
+      ? Number(sampleEnd)
+      : Number(asset.duration || 0);
+
+  const single = await detectFacecamInBrowser(asset, {
+    sampleStart: start,
+    sampleEnd: end,
+  });
+
+  const scene = {
+    id: 'scene_01',
+    start: Math.round(start * 1000) / 1000,
+    end: Math.round(Math.max(start + 0.1, end) * 1000) / 1000,
+    layoutType: single.detected ? 'overlay_facecam' : 'no_face',
+    hasFacecam: Boolean(single.detected),
+    confidence: Number(single.confidence || 0),
+    faceCount: single.detected ? 1 : 0,
+    facecamBox: single.detected ? single.facecam : null,
+    focusBox: single.gameplay || { x: 0.14, y: 0.0, w: 0.72, h: 1.0 },
+  };
+
+  return {
+    sourceWidth: asset.width || 1920,
+    sourceHeight: asset.height || 1080,
+    duration: Number(asset.duration || 0),
+    detector: single.method || 'browser-fallback',
+    sceneDetector: 'single-window',
+    hasAnyFacecam: scene.hasFacecam,
+    primaryFacecamBox: scene.facecamBox,
+    scenes: [scene],
+  };
 }

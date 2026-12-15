@@ -40,8 +40,6 @@ export async function fetchAssets(projectId) {
   return Array.isArray(payload.assets) ? payload.assets : [];
 }
 
-
-
 export function uploadVideoAsset(file, { projectId, onProgress } = {}) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -104,17 +102,19 @@ export function isAudioOnlyAsset(asset) {
   if (!asset) return false;
   if (String(asset.mimeType || '').toLowerCase().startsWith('audio/')) return true;
   if (String(asset.videoCodec || '').toLowerCase() === 'none') return true;
-  return Number(asset.width || 0) === 0 && Number(asset.height || 0) === 0 && Boolean(asset.hasAudio);
+  return (
+    Number(asset.width || 0) === 0 &&
+    Number(asset.height || 0) === 0 &&
+    Boolean(asset.hasAudio)
+  );
 }
 
 export async function uploadAudioAsset(file, { projectId = null } = {}) {
-  const base =
-    import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000/api/v1';
   const form = new FormData();
   form.append('audio', file);
   if (projectId) form.append('projectId', projectId);
 
-  const res = await fetch(`${base}/assets/upload-audio`, {
+  const res = await fetch(`${API_BASE_URL}/assets/upload-audio`, {
     method: 'POST',
     body: form,
   });
@@ -126,17 +126,38 @@ export async function uploadAudioAsset(file, { projectId = null } = {}) {
 }
 
 export async function detectAssetFacecam(assetId) {
-  const base =
-    import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000/api/v1';
   const res = await fetch(
-    `${base}/assets/${encodeURIComponent(assetId)}/detect-facecam`,
+    `${API_BASE_URL}/assets/${encodeURIComponent(assetId)}/detect-facecam`,
     { method: 'POST' }
   );
   const payload = await res.json().catch(() => null);
   if (!res.ok) {
-    throw new Error(payload?.error || `Facecam detection failed (${res.status}).`);
+    throw new Error(
+      payload?.error || `Facecam detection failed (${res.status}).`
+    );
   }
   return payload.detection;
+}
+
+export async function analyzeAssetFacecamScenes(
+  assetId,
+  { startTime = null, endTime = null } = {}
+) {
+  const res = await fetch(
+    `${API_BASE_URL}/assets/${encodeURIComponent(assetId)}/analyze-facecam-scenes`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ startTime, endTime }),
+    }
+  );
+  const payload = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(
+      payload?.error || `Scene facecam analysis failed (${res.status}).`
+    );
+  }
+  return payload.analysis;
 }
 
 export async function extractFacecamAsset(
@@ -150,10 +171,8 @@ export async function extractFacecamAsset(
     includeAudio = false,
   }
 ) {
-  const base =
-    import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000/api/v1';
   const res = await fetch(
-    `${base}/assets/${encodeURIComponent(assetId)}/extract-facecam`,
+    `${API_BASE_URL}/assets/${encodeURIComponent(assetId)}/extract-facecam`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -174,4 +193,18 @@ export async function extractFacecamAsset(
     );
   }
   return payload.asset;
+}
+
+export async function deleteAssetFile(assetId, projectId = null) {
+  if (!assetId) return null;
+  const qs = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+  const res = await fetch(
+    `${API_BASE_URL}/assets/${encodeURIComponent(assetId)}${qs}`,
+    { method: 'DELETE' }
+  );
+  const payload = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(payload?.error || `Failed to delete asset (${res.status}).`);
+  }
+  return payload;
 }

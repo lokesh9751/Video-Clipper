@@ -3,30 +3,19 @@ import { useNavigate } from 'react-router-dom';
 import {
   Clock,
   FolderOpen,
-  Keyboard,
   Loader2,
   Plus,
-  Sparkles,
-  Subtitles,
   Trash2,
-  Upload,
   Video,
 } from 'lucide-react';
 import { Button } from '@/components/common/Button';
-import { ShortcutsModal } from '@/components/common/ShortcutsModal';
-import {
-  CreateStudioView,
-  STUDIO_RECIPES,
-} from '@/pages/CreateStudioView';
+import { CreateStudioView } from '@/pages/CreateStudioView';
 import { ALLOWED_EXTENSIONS, resolveMediaUrl } from '@/services/assetsApi';
 import { createProject } from '@/services/projectsApi';
 import { formatDuration } from '@/utils/formatters';
 
 const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000/api/v1';
-
-// Toggle back to true when Recipes are ready to showcase
-const SHOW_RECIPES = false;
 
 const PLACEHOLDERS = [
   'Drop a YouTube link',
@@ -116,60 +105,6 @@ function ProjectThumbnail({ src, title }) {
   );
 }
 
-function RecipeArtwork({ id }) {
-  if (id === 'long-video') {
-    return (
-      <div className="w-16 h-12 rounded-lg bg-[#1c1c22] border border-white/10 flex flex-col justify-between p-1.5 shrink-0">
-        <div className="flex items-center gap-1">
-          <span className="h-1.5 w-5 rounded-full bg-white/75" />
-          <span className="h-1.5 w-2 rounded-full bg-amber-400/90" />
-        </div>
-        <div className="flex items-end gap-1">
-          <span className="h-4 w-3 rounded-[3px] bg-white/15 border border-white/15" />
-          <span className="h-5 w-3.5 rounded-[3px] bg-white/90" />
-          <span className="h-4 w-3 rounded-[3px] bg-white/15 border border-white/15" />
-        </div>
-      </div>
-    );
-  }
-  if (id === 'gaming') {
-    return (
-      <div className="w-16 h-12 rounded-lg bg-[#1c1c22] border border-white/10 flex flex-col justify-between p-1.5 shrink-0">
-        <div className="flex items-center justify-between">
-          <span className="text-[8px] font-mono text-amber-400">LIVE</span>
-          <Sparkles size={10} className="text-white/80" />
-        </div>
-        <div className="h-3.5 rounded-[3px] bg-white/10 border border-white/10 flex items-center justify-center">
-          <span className="text-[7px] font-mono font-bold text-white tracking-wider">
-            CLUTCH
-          </span>
-        </div>
-      </div>
-    );
-  }
-  if (id === 'talking') {
-    return (
-      <div className="w-16 h-12 rounded-lg bg-[#1c1c22] border border-white/10 flex items-center justify-center gap-1 p-1.5 shrink-0">
-        {[12, 22, 16, 26, 14, 20].map((h, i) => (
-          <span
-            key={i}
-            className="w-1 rounded-full bg-white/75"
-            style={{ height: `${h}px` }}
-          />
-        ))}
-      </div>
-    );
-  }
-  return (
-    <div className="w-16 h-12 rounded-lg bg-[#1c1c22] border border-white/10 flex flex-col items-center justify-center gap-1 p-1.5 shrink-0">
-      <Subtitles size={13} className="text-white/90" />
-      <span className="px-1.5 py-0.5 rounded bg-black/80 text-[7px] font-mono font-bold text-[#facc15]">
-        CAPTIONS
-      </span>
-    </div>
-  );
-}
-
 export default function DashboardPage() {
   const navigate = useNavigate();
   const fileInputRef = useRef(null);
@@ -180,10 +115,7 @@ export default function DashboardPage() {
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [urlInput, setUrlInput] = useState('');
-  const [selectedRecipe, setSelectedRecipe] = useState('long-video');
   const [placeholderIdx, setPlaceholderIdx] = useState(0);
-  const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
-
   const [studioLaunch, setStudioLaunch] = useState(null);
 
   useEffect(() => {
@@ -247,13 +179,18 @@ export default function DashboardPage() {
     }
   };
 
-  const handleCommandSubmit = (e) => {
+  const handleCommandSubmit = async (e) => {
     e.preventDefault();
-    setStudioLaunch({
-      recipeId: selectedRecipe,
-      url: urlInput.trim(),
-      file: null,
-    });
+    const trimmedUrl = urlInput.trim();
+    if (trimmedUrl) {
+      setStudioLaunch({
+        recipeId: 'long-video',
+        url: trimmedUrl,
+        file: null,
+      });
+      return;
+    }
+    await handleOpenBlankEditor();
   };
 
   if (studioLaunch) {
@@ -277,56 +214,14 @@ export default function DashboardPage() {
 
   return (
     <div className="h-screen w-screen overflow-hidden bg-canvas text-text-primary flex">
-      {/* Left Slim Rail (Brand Mark + Shortcuts only) */}
-      <aside className="w-14 shrink-0 border-r border-border-subtle bg-[#0b0b0e] flex flex-col items-center justify-between py-3.5">
-        <button
-          type="button"
-          onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
-          title="Clipper Studio"
-          className="h-8 w-8 rounded-xl bg-white text-[#09090b] flex items-center justify-center font-display font-extrabold text-[13px] tracking-tighter cursor-pointer"
-        >
-          VC
-        </button>
-
-        <button
-          type="button"
-          title="Keyboard Shortcuts (?)"
-          onClick={() => setIsShortcutsOpen(true)}
-          className="h-9 w-9 rounded-xl text-text-secondary hover:text-text-primary hover:bg-white/[0.06] flex items-center justify-center transition-colors cursor-pointer"
-        >
-          <Keyboard size={17} strokeWidth={1.75} />
-        </button>
-      </aside>
-
       {/* Main Scrollable Studio Canvas */}
       <main className="flex-1 min-w-0 overflow-y-auto">
         <div className="max-w-[1160px] mx-auto px-8 py-7 flex flex-col gap-10">
-          {/* Top Utility Header */}
+          {/* Top Header */}
           <header className="flex items-center justify-between gap-4">
-            <div className="flex items-center gap-2.5">
-              <span className="font-display text-[15px] font-bold tracking-tight text-text-primary">
-                Clipper Studio
-              </span>
-              <span className="text-[11px] font-mono text-text-muted px-2 py-0.5 rounded-full bg-base border border-border-subtle">
-                Local Engine
-              </span>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <Button
-                variant="secondary"
-                size="compact"
-                disabled={isCreatingBlank}
-                onClick={handleOpenBlankEditor}
-              >
-                {isCreatingBlank ? (
-                  <Loader2 size={13} className="animate-spin" />
-                ) : (
-                  <Plus size={13} strokeWidth={2} />
-                )}
-                Blank timeline
-              </Button>
-            </div>
+            <span className="font-display text-[15px] font-bold tracking-tight text-text-primary">
+              Just Clip It
+            </span>
           </header>
 
           {/* Hero Command Bar */}
@@ -348,7 +243,7 @@ export default function DashboardPage() {
                 const file = e.target.files?.[0];
                 if (file) {
                   setStudioLaunch({
-                    recipeId: selectedRecipe,
+                    recipeId: 'long-video',
                     url: '',
                     file,
                   });
@@ -380,80 +275,20 @@ export default function DashboardPage() {
                 />
               </div>
 
-              <div className="hidden sm:block w-px h-8 bg-white/10 shrink-0" />
-
-              <label className="flex flex-col justify-center px-2.5 py-1 rounded-xl hover:bg-white/[0.04] transition-colors cursor-pointer shrink-0">
-                <span className="text-[10px] font-medium text-text-muted leading-none mb-0.5">
-                  Recipe
-                </span>
-                <select
-                  value={selectedRecipe}
-                  onChange={(e) => setSelectedRecipe(e.target.value)}
-                  className="bg-transparent text-[12px] font-semibold text-text-primary focus:outline-none cursor-pointer pr-1"
-                >
-                  {STUDIO_RECIPES.map((r) => (
-                    <option
-                      key={r.id}
-                      value={r.id}
-                      className="bg-[#16161a] text-text-primary"
-                    >
-                      {r.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
               <Button
                 type="submit"
                 variant="primary"
                 size="lg"
+                disabled={isCreatingBlank}
                 className="shrink-0 px-6"
               >
+                {isCreatingBlank && (
+                  <Loader2 size={14} className="animate-spin" />
+                )}
                 Create video
               </Button>
             </form>
           </section>
-
-          {/* Start with a Recipe Row (hidden until ready) */}
-          {SHOW_RECIPES && (
-            <section className="flex flex-col gap-3">
-              <div className="flex items-center justify-between">
-                <h2 className="font-display text-[13px] font-semibold text-text-secondary">
-                  Start with a Recipe
-                </h2>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                {STUDIO_RECIPES.map((recipe) => (
-                  <button
-                    key={recipe.id}
-                    type="button"
-                    onClick={() =>
-                      setStudioLaunch({
-                        recipeId: recipe.id,
-                        url: urlInput.trim(),
-                        file: null,
-                      })
-                    }
-                    className="group relative rounded-2xl bg-base hover:bg-elevated border border-border-subtle hover:border-border-strong p-3.5 flex items-center gap-3.5 text-left transition-all cursor-pointer"
-                  >
-                    <RecipeArtwork id={recipe.id} />
-                    <div className="min-w-0 flex flex-col gap-0.5">
-                      <span className="text-[13px] font-semibold text-text-primary group-hover:text-white truncate">
-                        {recipe.name}
-                      </span>
-                      <span className="text-[11px] text-text-muted line-clamp-2 leading-snug">
-                        {recipe.subtitle}
-                      </span>
-                    </div>
-                    <span className="absolute top-2.5 right-2.5 text-[9px] font-mono uppercase px-1.5 py-0.5 rounded-md bg-white/[0.06] text-text-secondary">
-                      {recipe.tag}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </section>
-          )}
 
           {/* Recent Projects Grid */}
           <section className="flex flex-col gap-3.5 pb-8">
@@ -465,31 +300,6 @@ export default function DashboardPage() {
                 <span className="text-[11px] font-mono text-text-muted">
                   {projects.length}
                 </span>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <Button
-                  variant="secondary"
-                  size="compact"
-                  onClick={() => fileInputRef.current?.click()}
-                >
-                  <Upload size={13} strokeWidth={1.75} />
-                  Upload video
-                </Button>
-                <Button
-                  variant="primary"
-                  size="compact"
-                  onClick={() =>
-                    setStudioLaunch({
-                      recipeId: selectedRecipe,
-                      url: '',
-                      file: null,
-                    })
-                  }
-                >
-                  <Plus size={13} strokeWidth={2} />
-                  New project
-                </Button>
               </div>
             </div>
 
@@ -617,11 +427,6 @@ export default function DashboardPage() {
           </section>
         </div>
       </main>
-
-      <ShortcutsModal
-        isOpen={isShortcutsOpen}
-        onClose={() => setIsShortcutsOpen(false)}
-      />
     </div>
   );
 }

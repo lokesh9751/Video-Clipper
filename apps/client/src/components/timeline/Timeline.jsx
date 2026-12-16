@@ -1497,7 +1497,7 @@ export function Timeline({
                   }
                   className="w-20"
                 />
-                <span className="tabular-nums text-emerald-300 w-10">
+                <span className=" text-emerald-300  min-w-[56px] shrink-0 whitespace-nowrap text-right tabular-nums">
                   +{activeSelectedComp.makeupDb} dB
                 </span>
               </label>

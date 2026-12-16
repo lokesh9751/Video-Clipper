@@ -39,6 +39,71 @@ const RATIO_MAP = {
   '1:1': 1,
 };
 
+// Module-level shared AudioContext & WeakMap so route switches / StrictMode remounts
+// never close an AudioContext that an <audio> element is bound to.
+let sharedAudioCtx = null;
+const audioGraphByEl = new WeakMap();
+
+function getSharedAudioContext() {
+  if (typeof window === 'undefined') return null;
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return null;
+  if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+    sharedAudioCtx = new AudioCtx();
+  }
+  return sharedAudioCtx;
+}
+
+function connectAudioGraph(graph) {
+  if (!graph || graph.connected || graph.ctx.state === 'closed') return;
+  try {
+    graph.source.connect(graph.dryGain);
+    graph.dryGain.connect(graph.outputGain);
+
+    graph.source.connect(graph.compressor);
+    graph.compressor.connect(graph.makeupGain);
+    graph.makeupGain.connect(graph.wetGain);
+    graph.wetGain.connect(graph.outputGain);
+
+    graph.outputGain.connect(graph.ctx.destination);
+    graph.connected = true;
+  } catch {
+    // ignore connection errors
+  }
+}
+
+function disconnectAudioGraph(graph) {
+  if (!graph || !graph.connected) return;
+  try {
+    graph.source.disconnect();
+    graph.dryGain.disconnect();
+    graph.compressor.disconnect();
+    graph.makeupGain.disconnect();
+    graph.wetGain.disconnect();
+    graph.outputGain.disconnect();
+  } catch {
+    // ignore disconnect errors during teardown
+  }
+  graph.connected = false;
+}
+
+function setAudioParam(param, value, ctx) {
+  if (!param || !Number.isFinite(value)) return;
+  const now = ctx.currentTime;
+  if (ctx.state === 'running') {
+    param.setTargetAtTime(value, now, 0.012);
+  } else {
+    param.cancelScheduledValues(now);
+    param.value = value;
+  }
+}
+
+function withAudioStreamParam(url) {
+  if (!url) return '';
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}stream=audio`;
+}
+
 function getItemDuration(item) {
   const srcDur = Math.max(
     0,
@@ -191,7 +256,6 @@ export function VideoPreview({
 }) {
   const videoRefs = useRef(new Map());
   const audioRefs = useRef(new Map());
-  const audioCtxRef = useRef(null);
   const audioGraphRefs = useRef(new Map());
   const matteRef = useRef(null);
   const stageRef = useRef(null);
@@ -217,55 +281,74 @@ export function VideoPreview({
   const aspectRatio = project.settings?.aspectRatio || '16:9';
   const targetRatio = RATIO_MAP[aspectRatio] || 16 / 9;
 
+  // Resume shared AudioContext on any user interaction
+  useEffect(() => {
+    const unlockAudioContext = () => {
+      if (sharedAudioCtx && sharedAudioCtx.state === 'suspended') {
+        sharedAudioCtx.resume().catch(() => {});
+      }
+    };
+    window.addEventListener('pointerdown', unlockAudioContext, { passive: true });
+    window.addEventListener('keydown', unlockAudioContext, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlockAudioContext);
+      window.removeEventListener('keydown', unlockAudioContext);
+    };
+  }, []);
+
+  // Disconnect (never close!) Web Audio nodes when VideoPreview unmounts
   useEffect(() => {
     return () => {
       for (const graph of audioGraphRefs.current.values()) {
-        try {
-          graph.source.disconnect();
-          graph.compressor.disconnect();
-          graph.makeupGain.disconnect();
-        } catch {
-          // ignore disconnect errors during teardown
-        }
+        disconnectAudioGraph(graph);
       }
       audioGraphRefs.current.clear();
-      if (audioCtxRef.current) {
-        audioCtxRef.current.close().catch(() => {});
-        audioCtxRef.current = null;
-      }
     };
   }, []);
 
   const ensureAudioGraph = (channelKey, el) => {
-    const existing = audioGraphRefs.current.get(channelKey);
-    if (existing && existing.el === el) {
-      return existing;
-    }
-    if (existing) {
-      try {
-        existing.source.disconnect();
-        existing.compressor.disconnect();
-        existing.makeupGain.disconnect();
-      } catch {
-        // ignore stale cleanup
+    if (!el) return null;
+
+    // Reuse existing 1-to-1 graph bound to this <audio> DOM element and reconnect if needed
+    const existingByEl = audioGraphByEl.get(el);
+    if (existingByEl && existingByEl.ctx.state !== 'closed') {
+      if (!existingByEl.connected) {
+        connectAudioGraph(existingByEl);
       }
-      audioGraphRefs.current.delete(channelKey);
+      audioGraphRefs.current.set(channelKey, existingByEl);
+      return existingByEl;
     }
 
     try {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      if (!AudioCtx) return null;
-      if (!audioCtxRef.current) {
-        audioCtxRef.current = new AudioCtx();
-      }
-      const ctx = audioCtxRef.current;
+      const ctx = getSharedAudioContext();
+      if (!ctx) return null;
+
       const source = ctx.createMediaElementSource(el);
+      const dryGain = ctx.createGain();
       const compressor = ctx.createDynamicsCompressor();
       const makeupGain = ctx.createGain();
-      source.connect(compressor);
-      compressor.connect(makeupGain);
-      makeupGain.connect(ctx.destination);
-      const node = { el, ctx, source, compressor, makeupGain };
+      const wetGain = ctx.createGain();
+      const outputGain = ctx.createGain();
+
+      dryGain.gain.value = 1;
+      wetGain.gain.value = 0;
+      makeupGain.gain.value = 1;
+      outputGain.gain.value = 1;
+
+      const node = {
+        el,
+        ctx,
+        source,
+        dryGain,
+        compressor,
+        makeupGain,
+        wetGain,
+        outputGain,
+        connected: false,
+      };
+
+      connectAudioGraph(node);
+      audioGraphByEl.set(el, node);
       audioGraphRefs.current.set(channelKey, node);
       return node;
     } catch {
@@ -368,12 +451,23 @@ export function VideoPreview({
           key,
           trackIndex,
           assetId: ac.assetId,
-          url: resolveMediaUrl(asset.url),
+          url: withAudioStreamParam(resolveMediaUrl(asset.url)),
         });
       }
     }
     return Array.from(seen.values());
   }, [audioClips, project.assets]);
+
+  // Disconnect graphs ONLY when an audio channel is removed from the timeline
+  useEffect(() => {
+    const activeKeys = new Set(audioChannels.map((ch) => ch.key));
+    for (const [key, graph] of audioGraphRefs.current.entries()) {
+      if (!activeKeys.has(key)) {
+        disconnectAudioGraph(graph);
+        audioGraphRefs.current.delete(key);
+      }
+    }
+  }, [audioChannels]);
 
   const liveTimeRef = useRef(timelineTime);
   const timelineTimeRef = useRef(timelineTime);
@@ -457,7 +551,6 @@ export function VideoPreview({
 
     setFailedAssets((prev) => ({ ...prev, [assetId]: initial }));
 
-    // Probe the URL to distinguish missing file (404) / offline server vs genuine codec error
     fetch(url, { method: 'HEAD' })
       .then((res) => {
         if (res.status === 404) {
@@ -548,44 +641,46 @@ export function VideoPreview({
 
         const baseVol =
           activeAc.volume != null ? Math.max(0, Number(activeAc.volume)) : 1;
-        const targetGain = baseVol * fadeMult;
-        el.volume = Math.max(0, Math.min(1, targetGain));
+        const targetGain = Math.max(0, baseVol * fadeMult);
         el.muted = monitorMuted || Boolean(activeAc.muted);
 
-        // Per-Clip Live Web Audio Compressor + Makeup / Over-100% Volume Gain
+        // Per-Clip Live Web Audio Compressor with True Dry/Wet Bypass & Pre-Fader Gain
         const comp = resolveAudioCompressor(activeAc.compressor);
-        const existingGraph = audioGraphRefs.current.get(ch.key);
+        const existingGraph =
+          audioGraphByEl.get(el) || audioGraphRefs.current.get(ch.key);
         const graph =
           comp.enabled || targetGain > 1
             ? ensureAudioGraph(ch.key, el)
-            : existingGraph;
+            : existingGraph
+              ? ensureAudioGraph(ch.key, el)
+              : null;
 
         if (graph) {
-          const { ctx, compressor, makeupGain } = graph;
+          el.volume = 1;
+          const { ctx, dryGain, compressor, makeupGain, wetGain, outputGain } =
+            graph;
           if (playing && ctx.state === 'suspended') {
             ctx.resume().catch(() => {});
           }
-          const now = ctx.currentTime;
-          const volOverflow = targetGain > 1 ? targetGain : 1;
+
+          setAudioParam(outputGain.gain, targetGain, ctx);
 
           if (comp.enabled) {
-            compressor.threshold.setTargetAtTime(comp.threshold, now, 0.015);
-            compressor.knee.setTargetAtTime(comp.knee, now, 0.015);
-            compressor.ratio.setTargetAtTime(comp.ratio, now, 0.015);
-            compressor.attack.setTargetAtTime(comp.attack, now, 0.015);
-            compressor.release.setTargetAtTime(comp.release, now, 0.015);
+            setAudioParam(compressor.threshold, comp.threshold, ctx);
+            setAudioParam(compressor.knee, comp.knee, ctx);
+            setAudioParam(compressor.ratio, comp.ratio, ctx);
+            setAudioParam(compressor.attack, comp.attack, ctx);
+            setAudioParam(compressor.release, comp.release, ctx);
             const linearMakeup = Math.pow(10, comp.makeupDb / 20);
-            makeupGain.gain.setTargetAtTime(
-              linearMakeup * volOverflow,
-              now,
-              0.015
-            );
+            setAudioParam(makeupGain.gain, linearMakeup, ctx);
+            setAudioParam(dryGain.gain, 0, ctx);
+            setAudioParam(wetGain.gain, 1, ctx);
           } else {
-            compressor.threshold.setTargetAtTime(0, now, 0.015);
-            compressor.knee.setTargetAtTime(0, now, 0.015);
-            compressor.ratio.setTargetAtTime(1, now, 0.015);
-            makeupGain.gain.setTargetAtTime(volOverflow, now, 0.015);
+            setAudioParam(dryGain.gain, 1, ctx);
+            setAudioParam(wetGain.gain, 0, ctx);
           }
+        } else {
+          el.volume = Math.max(0, Math.min(1, targetGain));
         }
 
         const targetSrc = srcStart + elapsed * speed;
@@ -695,6 +790,10 @@ export function VideoPreview({
     if (!isPlaying) return undefined;
 
     setShowSyncMenu(false);
+
+    if (sharedAudioCtx && sharedAudioCtx.state === 'suspended') {
+      sharedAudioCtx.resume().catch(() => {});
+    }
 
     let startT = timelineTimeRef.current;
     if (totalDurationRef.current > 0 && startT >= totalDurationRef.current - 0.08) {
@@ -1231,6 +1330,9 @@ export function VideoPreview({
 
   const togglePlay = () => {
     if (!hasAnyTimeline && !fallbackAsset) return;
+    if (sharedAudioCtx && sharedAudioCtx.state === 'suspended') {
+      sharedAudioCtx.resume().catch(() => {});
+    }
     if (!isPlaying && totalDuration > 0 && liveTime >= totalDuration - 0.08) {
       liveTimeRef.current = 0;
       setSmoothTime(0);
@@ -1365,17 +1467,6 @@ export function VideoPreview({
                   audioRefs.current.set(ch.key, node);
                 } else {
                   audioRefs.current.delete(ch.key);
-                  const oldGraph = audioGraphRefs.current.get(ch.key);
-                  if (oldGraph) {
-                    try {
-                      oldGraph.source.disconnect();
-                      oldGraph.compressor.disconnect();
-                      oldGraph.makeupGain.disconnect();
-                    } catch {
-                      // ignore
-                    }
-                    audioGraphRefs.current.delete(ch.key);
-                  }
                 }
               }}
               src={ch.url}
@@ -1521,6 +1612,7 @@ export function VideoPreview({
                   >
                     <video
                       key={`${asset.assetId}_${retryCount}`}
+                      crossOrigin="anonymous"
                       ref={(node) => {
                         if (node) videoRefs.current.set(asset.assetId, node);
                         else videoRefs.current.delete(asset.assetId);

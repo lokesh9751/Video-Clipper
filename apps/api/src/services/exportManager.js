@@ -6,10 +6,13 @@ import fsp from 'node:fs/promises';
 import crypto from 'node:crypto';
 import { buildFfmpegExportPlan } from '@clipper/media-engine';
 import { probeMedia } from './ffprobe.js';
+import {
+  getProjectUploadDir,
+  resolveUploadFilePath,
+} from '../utils/storagePaths.js';
 
 const execFileAsync = promisify(execFile);
 const FFMPEG_BIN = process.env.FFMPEG_PATH || 'ffmpeg';
-const UPLOADS_DIR = path.resolve(import.meta.dirname, '../../uploads');
 const EXPORTS_DIR = path.resolve(import.meta.dirname, '../../exports');
 
 fs.mkdirSync(EXPORTS_DIR, { recursive: true });
@@ -40,6 +43,29 @@ function sanitizeFileName(name) {
   return cleaned || 'export';
 }
 
+function resolveProjectAssetPath(asset, projectId) {
+  if (!asset) return null;
+
+  const direct = resolveUploadFilePath(asset.filename);
+  if (direct) return direct;
+
+  if (asset.url) {
+    const fromUrl = String(asset.url).replace(/^\/?uploads\//i, '');
+    const resolvedFromUrl = resolveUploadFilePath(fromUrl);
+    if (resolvedFromUrl) return resolvedFromUrl;
+  }
+
+  const baseName = path.basename(asset.filename || '');
+  if (baseName && projectId) {
+    const inProjectDir = path.join(getProjectUploadDir(projectId), baseName);
+    if (fs.existsSync(inProjectDir)) {
+      return inProjectDir;
+    }
+  }
+
+  return null;
+}
+
 export function getExportJob(exportId) {
   return jobs.get(exportId) || null;
 }
@@ -54,13 +80,7 @@ export function startExportJob({ project, exportSettings }) {
     project,
     exportSettings,
     outputPath,
-    resolveAssetPath: (asset) => {
-      // Strictly confine asset lookup to UPLOADS_DIR using basename only
-      const safeName = path.basename(asset.filename || '');
-      if (!safeName) return null;
-      const fullPath = path.join(UPLOADS_DIR, safeName);
-      return fs.existsSync(fullPath) ? fullPath : null;
-    },
+    resolveAssetPath: (asset) => resolveProjectAssetPath(asset, project.id),
   });
 
   const job = {
@@ -96,7 +116,10 @@ export function startExportJob({ project, exportSettings }) {
         const us = Number(line.slice('out_time_us='.length));
         if (Number.isFinite(us) && plan.totalDuration > 0) {
           const sec = us / 1_000_000;
-          const pct = Math.min(99, Math.max(0, Math.round((sec / plan.totalDuration) * 100)));
+          const pct = Math.min(
+            99,
+            Math.max(0, Math.round((sec / plan.totalDuration) * 100))
+          );
           job.progress = pct;
         }
       }
@@ -129,7 +152,6 @@ export function startExportJob({ project, exportSettings }) {
       return;
     }
 
-    // Verify output exists and is a valid video before reporting success
     try {
       const metadata = await probeMedia(outputPath);
       job.outputMetadata = metadata;

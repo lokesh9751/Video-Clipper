@@ -6,11 +6,17 @@ import fsp from 'node:fs/promises';
 import crypto from 'node:crypto';
 import { buildFfmpegExportPlan } from '@clipper/media-engine';
 import { pool } from '../database/db.js';
+import {
+  UPLOADS_DIR,
+  getProjectUploadDir,
+  resolveUploadFilePath,
+  toRelativeUploadFilename,
+  toUploadPublicUrl,
+} from '../utils/storagePaths.js';
 
 export const EXPORT_QUEUE_NAME = 'video-exports';
 export const EXPORT_CANCEL_CHANNEL = 'clipper:export:cancel';
 
-const UPLOADS_DIR = path.resolve(import.meta.dirname, '../../uploads');
 const OVERLAYS_ROOT = path.join(UPLOADS_DIR, 'export-overlays');
 const EXPORTS_DIR = path.resolve(import.meta.dirname, '../../exports');
 fs.mkdirSync(EXPORTS_DIR, { recursive: true });
@@ -50,6 +56,59 @@ function sanitizeFileName(name) {
   return cleaned || 'export';
 }
 
+function resolveProjectAssetPath(asset, projectId) {
+  if (!asset) return null;
+
+  // 1. Direct relative path ("projects/<id>/<file>" or legacy "<file>")
+  const direct = resolveUploadFilePath(asset.filename);
+  if (direct) return direct;
+
+  // 2. Fallback from asset.url ("/uploads/projects/<id>/<file>")
+  if (asset.url) {
+    const fromUrl = String(asset.url).replace(/^\/?uploads\//i, '');
+    const resolvedFromUrl = resolveUploadFilePath(fromUrl);
+    if (resolvedFromUrl) return resolvedFromUrl;
+  }
+
+  // 3. Fallback inside this project's isolated folder if client held a pre-migration filename
+  const baseName = path.basename(asset.filename || '');
+  if (baseName && projectId) {
+    const inProjectDir = path.join(getProjectUploadDir(projectId), baseName);
+    if (fs.existsSync(inProjectDir)) {
+      return inProjectDir;
+    }
+  }
+
+  return null;
+}
+
+function normalizeProjectAssetsForWorker(project) {
+  if (!project?.assets || typeof project.assets !== 'object') return project;
+  const nextAssets = { ...project.assets };
+
+  for (const [id, asset] of Object.entries(nextAssets)) {
+    const absPath = resolveProjectAssetPath(asset, project.id);
+    if (!absPath) continue;
+    const rel = path.relative(UPLOADS_DIR, absPath).replace(/\\/g, '/');
+    if (rel && !rel.startsWith('..')) {
+      nextAssets[id] = {
+        ...asset,
+        filename: rel,
+        url: toUploadPublicUrl(rel),
+      };
+    } else if (project.id && asset?.filename) {
+      const fallbackRel = toRelativeUploadFilename(project.id, asset.filename);
+      nextAssets[id] = {
+        ...asset,
+        filename: fallbackRel,
+        url: toUploadPublicUrl(fallbackRel),
+      };
+    }
+  }
+
+  return { ...project, assets: nextAssets };
+}
+
 export function mapExportRow(row, { includeInternalPath = false } = {}) {
   if (!row) return null;
   const mapped = {
@@ -78,17 +137,15 @@ export async function enqueueExportJob({ project, exportSettings }) {
   const outputFilename = `${safeBase}_${exportId}.mp4`;
   const outputPath = path.join(EXPORTS_DIR, outputFilename);
 
+  const normalizedProject = normalizeProjectAssetsForWorker(project);
+
   // Validate project + source files synchronously before queueing
   const plan = buildFfmpegExportPlan({
-    project,
+    project: normalizedProject,
     exportSettings,
     outputPath,
-    resolveAssetPath: (asset) => {
-      const safeName = path.basename(asset.filename || '');
-      if (!safeName) return null;
-      const fullPath = path.join(UPLOADS_DIR, safeName);
-      return fs.existsSync(fullPath) ? fullPath : null;
-    },
+    resolveAssetPath: (asset) =>
+      resolveProjectAssetPath(asset, normalizedProject.id),
   });
 
   const mergedSettings = {
@@ -104,27 +161,28 @@ export async function enqueueExportJob({ project, exportSettings }) {
 
   // Only link project_id if it exists in MySQL projects table
   let dbProjectId = null;
-  if (project.id) {
+  if (normalizedProject.id) {
     const [rows] = await pool.query('SELECT id FROM projects WHERE id = ?', [
-      project.id,
+      normalizedProject.id,
     ]);
     if (rows.length > 0) {
-      dbProjectId = project.id;
+      dbProjectId = normalizedProject.id;
     } else {
       const title =
-        String(project.title || 'Untitled Project').trim().slice(0, 255) ||
-        'Untitled Project';
+        String(normalizedProject.title || 'Untitled Project')
+          .trim()
+          .slice(0, 255) || 'Untitled Project';
       await pool.query(
         `INSERT IGNORE INTO projects (id, title, schema_version, clip_count, total_duration)
          VALUES (?, ?, ?, ?, 0)`,
         [
-          project.id,
+          normalizedProject.id,
           title,
-          project.schemaVersion || 1,
-          project.clips?.length || 0,
+          normalizedProject.schemaVersion || 1,
+          normalizedProject.clips?.length || 0,
         ]
       );
-      dbProjectId = project.id;
+      dbProjectId = normalizedProject.id;
     }
   }
 
@@ -147,7 +205,7 @@ export async function enqueueExportJob({ project, exportSettings }) {
     'render-mp4',
     {
       exportId,
-      project,
+      project: normalizedProject,
       exportSettings: mergedSettings,
       outputFilename,
       outputPath,

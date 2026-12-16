@@ -753,7 +753,7 @@ export function CreateStudioView({
             </section>
 
             {/* 2. Recipe Selector Bar */}
-            <section className="rounded-2xl bg-base border border-border-subtle px-5 py-3.5 flex items-center justify-between gap-3">
+            {/*<section className="rounded-2xl bg-base border border-border-subtle px-5 py-3.5 flex items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
                 <span className="text-[12px] text-text-secondary">Recipe</span>
                 <select
@@ -776,7 +776,7 @@ export function CreateStudioView({
 
             <span className="text-[11px] font-medium text-text-muted px-1 pt-1">
               Recipe settings
-            </span>
+            </span>*/}
 
             {/* 3. Clipping Card */}
             <section className="rounded-2xl bg-base border border-border-subtle p-5 flex flex-col gap-4">

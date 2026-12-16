@@ -9,11 +9,18 @@ import { promisify } from 'node:util';
 import { probeMedia } from '../services/ffprobe.js';
 import { requestFacecamDetect } from '../services/aiClient.js';
 import { pool } from '../database/db.js';
+import {
+  UPLOADS_DIR,
+  getProjectUploadDir,
+  moveFileIntoProjectFolder,
+  resolveUploadFilePath,
+  toRelativeUploadFilename,
+  toUploadPublicUrl,
+} from '../utils/storagePaths.js';
 
 const router = Router();
 const execFileAsync = promisify(execFile);
 
-const UPLOADS_DIR = path.resolve(import.meta.dirname, '../../uploads');
 const FFPROBE_BIN = process.env.FFPROBE_PATH || 'ffprobe';
 const FFMPEG_BIN = process.env.FFMPEG_PATH || 'ffmpeg';
 const AI_SERVICE_URL = (
@@ -41,7 +48,10 @@ const ALLOWED_AUDIO_EXTENSIONS = new Set([
 ]);
 
 const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
+  destination: (_req, _file, cb) => {
+    fsSync.mkdirSync(UPLOADS_DIR, { recursive: true });
+    cb(null, UPLOADS_DIR);
+  },
   filename: (_req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
     const id = crypto.randomUUID();
@@ -182,6 +192,29 @@ async function linkAssetToProject(projectId, assetId) {
   );
 }
 
+async function isAssetUsedInAnyTimeline(assetId) {
+  const [docRows] = await pool.query(
+    'SELECT project_id, document_json FROM project_documents WHERE document_json LIKE ?',
+    [`%${assetId}%`]
+  );
+  for (const row of docRows) {
+    try {
+      const doc =
+        typeof row.document_json === 'string'
+          ? JSON.parse(row.document_json)
+          : row.document_json;
+      const inClips = (doc?.clips || []).some((c) => c.assetId === assetId);
+      const inAudio = (doc?.audioClips || []).some(
+        (a) => a.assetId === assetId
+      );
+      if (inClips || inAudio) return true;
+    } catch {
+      // ignore malformed json
+    }
+  }
+  return false;
+}
+
 // GET /api/v1/assets?projectId=...
 router.get('/', async (req, res) => {
   const projectId = req.query.projectId ? String(req.query.projectId) : null;
@@ -208,7 +241,7 @@ router.get('/', async (req, res) => {
   }
 });
 
-// POST /api/v1/assets/upload (Video)
+// POST /api/v1/assets/upload (Video -> stored inside uploads/projects/<projectId>/)
 router.post('/upload', (req, res) => {
   uploadVideo.single('video')(req, res, async (uploadErr) => {
     if (uploadErr) {
@@ -224,28 +257,38 @@ router.post('/upload', (req, res) => {
       return res.status(400).json({ error: 'No video file was provided.' });
     }
 
+    let finalPath = req.file.path;
     try {
-      const metadata = await probeMedia(req.file.path);
+      const projectId = req.body?.projectId
+        ? String(req.body.projectId).trim()
+        : null;
+      const moved = await moveFileIntoProjectFolder(
+        req.file.path,
+        projectId,
+        req.file.filename
+      );
+      finalPath = moved.absPath;
+
+      const metadata = await probeMedia(finalPath);
       const assetId = path.parse(req.file.filename).name;
 
       const asset = {
         assetId,
         name: req.file.originalname,
-        filename: req.file.filename,
+        filename: moved.relFilename,
         mimeType: req.file.mimetype,
-        url: `/uploads/${req.file.filename}`,
+        url: moved.publicUrl,
         ...metadata,
         sizeBytes: metadata.sizeBytes ?? req.file.size,
         uploadedAt: new Date().toISOString(),
       };
 
       await saveAssetToDb(asset);
-      const projectId = req.body?.projectId ? String(req.body.projectId) : null;
       await linkAssetToProject(projectId, assetId);
 
       return res.status(201).json({ asset });
     } catch (probeErr) {
-      await fs.unlink(req.file.path).catch(() => {});
+      await fs.unlink(finalPath).catch(() => {});
       return res.status(422).json({
         error: probeErr.message || 'Could not extract video metadata.',
       });
@@ -253,7 +296,7 @@ router.post('/upload', (req, res) => {
   });
 });
 
-// POST /api/v1/assets/upload-audio (External Audio / Music / SFX)
+// POST /api/v1/assets/upload-audio (External Audio -> stored inside uploads/projects/<projectId>/)
 router.post('/upload-audio', (req, res) => {
   uploadAudio.single('audio')(req, res, async (uploadErr) => {
     if (uploadErr) {
@@ -269,8 +312,19 @@ router.post('/upload-audio', (req, res) => {
       return res.status(400).json({ error: 'No audio file was provided.' });
     }
 
+    let finalPath = req.file.path;
     try {
-      const metadata = await probeAudioOnly(req.file.path);
+      const projectId = req.body?.projectId
+        ? String(req.body.projectId).trim()
+        : null;
+      const moved = await moveFileIntoProjectFolder(
+        req.file.path,
+        projectId,
+        req.file.filename
+      );
+      finalPath = moved.absPath;
+
+      const metadata = await probeAudioOnly(finalPath);
       const assetId = path.parse(req.file.filename).name;
       const ext = path.extname(req.file.filename).toLowerCase();
       const mimeType =
@@ -287,21 +341,20 @@ router.post('/upload-audio', (req, res) => {
       const asset = {
         assetId,
         name: req.file.originalname,
-        filename: req.file.filename,
+        filename: moved.relFilename,
         mimeType,
-        url: `/uploads/${req.file.filename}`,
+        url: moved.publicUrl,
         ...metadata,
         sizeBytes: metadata.sizeBytes ?? req.file.size,
         uploadedAt: new Date().toISOString(),
       };
 
       await saveAssetToDb(asset);
-      const projectId = req.body?.projectId ? String(req.body.projectId) : null;
       await linkAssetToProject(projectId, assetId);
 
       return res.status(201).json({ asset });
     } catch (probeErr) {
-      await fs.unlink(req.file.path).catch(() => {});
+      await fs.unlink(finalPath).catch(() => {});
       return res.status(422).json({
         error: probeErr.message || 'Could not extract audio metadata.',
       });
@@ -320,9 +373,8 @@ router.post('/:assetId/detect-facecam', async (req, res) => {
       return res.status(404).json({ error: 'Source asset not found.' });
     }
 
-    const safeName = path.basename(rows[0].filename || '');
-    const fullPath = path.join(UPLOADS_DIR, safeName);
-    if (!fsSync.existsSync(fullPath)) {
+    const fullPath = resolveUploadFilePath(rows[0].filename);
+    if (!fullPath) {
       return res.status(404).json({ error: 'Source file is missing on disk.' });
     }
 
@@ -338,7 +390,6 @@ router.post('/:assetId/detect-facecam', async (req, res) => {
 });
 
 // POST /api/v1/assets/:assetId/analyze-facecam-scenes
-// Universal scene-aware facecam & layout classifier
 router.post('/:assetId/analyze-facecam-scenes', async (req, res) => {
   const { startTime = null, endTime = null } = req.body || {};
 
@@ -351,9 +402,8 @@ router.post('/:assetId/analyze-facecam-scenes', async (req, res) => {
       return res.status(404).json({ error: 'Source asset not found.' });
     }
 
-    const safeName = path.basename(rows[0].filename || '');
-    const fullPath = path.join(UPLOADS_DIR, safeName);
-    if (!fsSync.existsSync(fullPath)) {
+    const fullPath = resolveUploadFilePath(rows[0].filename);
+    if (!fullPath) {
       return res.status(404).json({ error: 'Source file is missing on disk.' });
     }
 
@@ -398,7 +448,6 @@ router.post('/:assetId/analyze-facecam-scenes', async (req, res) => {
 });
 
 // POST /api/v1/assets/:assetId/extract-facecam
-// Crops the detected/selected facecam box into a brand-new standalone MP4 asset
 router.post('/:assetId/extract-facecam', async (req, res) => {
   const {
     box = null,
@@ -423,9 +472,8 @@ router.post('/:assetId/extract-facecam', async (req, res) => {
     }
 
     const srcRow = rows[0];
-    const safeName = path.basename(srcRow.filename || '');
-    const inputPath = path.join(UPLOADS_DIR, safeName);
-    if (!fsSync.existsSync(inputPath)) {
+    const inputPath = resolveUploadFilePath(srcRow.filename);
+    if (!inputPath) {
       return res.status(404).json({ error: 'Source file is missing on disk.' });
     }
 
@@ -436,8 +484,12 @@ router.post('/:assetId/extract-facecam', async (req, res) => {
     const by = clamp(box.y, 0, Math.max(0, 1 - bh));
 
     const newAssetId = crypto.randomUUID();
-    const outFilename = `${newAssetId}.mp4`;
-    const outPath = path.join(UPLOADS_DIR, outFilename);
+    const outBasename = `${newAssetId}.mp4`;
+    const targetProjectId = projectId ? String(projectId).trim() : null;
+    const outDir = getProjectUploadDir(targetProjectId);
+    await fs.mkdir(outDir, { recursive: true });
+    const outPath = path.join(outDir, outBasename);
+    const relFilename = toRelativeUploadFilename(targetProjectId, outBasename);
 
     const hasRange =
       startTime != null &&
@@ -500,16 +552,16 @@ router.post('/:assetId/extract-facecam', async (req, res) => {
     const asset = {
       assetId: newAssetId,
       name: displayName,
-      filename: outFilename,
+      filename: relFilename,
       mimeType: 'video/mp4',
-      url: `/uploads/${outFilename}`,
+      url: toUploadPublicUrl(relFilename),
       ...metadata,
       sizeBytes: metadata.sizeBytes ?? stat.size,
       uploadedAt: new Date().toISOString(),
     };
 
     await saveAssetToDb(asset);
-    await linkAssetToProject(projectId ? String(projectId) : null, newAssetId);
+    await linkAssetToProject(targetProjectId, newAssetId);
 
     return res.status(201).json({ asset });
   } catch (err) {
@@ -519,10 +571,13 @@ router.post('/:assetId/extract-facecam', async (req, res) => {
   }
 });
 
-
 export async function cleanupOrphanAssets(candidateAssetIds = []) {
   const uniqueIds = [
-    ...new Set((candidateAssetIds || []).filter((id) => typeof id === 'string' && id.trim())),
+    ...new Set(
+      (candidateAssetIds || []).filter(
+        (id) => typeof id === 'string' && id.trim()
+      )
+    ),
   ];
   const deletedFiles = [];
 
@@ -536,6 +591,10 @@ export async function cleanupOrphanAssets(candidateAssetIds = []) {
         continue;
       }
 
+      if (await isAssetUsedInAnyTimeline(assetId)) {
+        continue;
+      }
+
       const [assetRows] = await pool.query(
         'SELECT filename FROM assets WHERE asset_id = ?',
         [assetId]
@@ -543,17 +602,19 @@ export async function cleanupOrphanAssets(candidateAssetIds = []) {
       const filename = assetRows?.[0]?.filename || null;
 
       await pool
-        .query('DELETE FROM transcripts WHERE asset_id = ?', [assetId])
+        .query('DELETE FROM asset_transcripts WHERE asset_id = ?', [assetId])
+        .catch(() => {});
+      await pool
+        .query('DELETE FROM asset_highlights WHERE asset_id = ?', [assetId])
         .catch(() => {});
       await pool.query('DELETE FROM assets WHERE asset_id = ?', [assetId]);
 
       if (filename) {
-        const safeName = path.basename(filename);
-        const fullPath = path.join(UPLOADS_DIR, safeName);
-        if (fsSync.existsSync(fullPath)) {
+        const fullPath = resolveUploadFilePath(filename);
+        if (fullPath) {
           await fs.unlink(fullPath).catch(() => {});
-          deletedFiles.push(safeName);
-          console.log(`[assets] Removed orphaned media from disk: ${safeName}`);
+          deletedFiles.push(filename);
+          console.log(`[assets] Removed orphaned media from disk: ${filename}`);
         }
       }
     } catch (err) {
@@ -565,7 +626,6 @@ export async function cleanupOrphanAssets(candidateAssetIds = []) {
 }
 
 // DELETE /api/v1/assets/:assetId?projectId=...
-// Unlinks asset from project and deletes the file from apps/api/uploads if unused elsewhere
 router.delete('/:assetId', async (req, res) => {
   const assetId = String(req.params.assetId || '').trim();
   const projectId = req.query.projectId
@@ -579,6 +639,16 @@ router.delete('/:assetId', async (req, res) => {
   }
 
   try {
+    if (await isAssetUsedInAnyTimeline(assetId)) {
+      return res.json({
+        deleted: false,
+        protectedByTimeline: true,
+        assetId,
+        removedFromDisk: false,
+        deletedFiles: [],
+      });
+    }
+
     if (projectId) {
       await pool.query(
         'DELETE FROM project_assets WHERE project_id = ? AND asset_id = ?',
@@ -603,4 +673,5 @@ router.delete('/:assetId', async (req, res) => {
     });
   }
 });
+
 export default router;

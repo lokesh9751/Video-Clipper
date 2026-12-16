@@ -21,6 +21,34 @@ const FFMPEG_BIN = process.env.FFMPEG_PATH || 'ffmpeg';
 const UPLOADS_DIR = path.resolve(import.meta.dirname, '../../api/uploads');
 const OVERLAYS_ROOT = path.join(UPLOADS_DIR, 'export-overlays');
 
+function resolveUploadFilePath(storedFilename) {
+  if (!storedFilename) return null;
+  const normalized = String(storedFilename)
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '');
+  if (!normalized) return null;
+
+  const candidate = path.resolve(UPLOADS_DIR, normalized);
+  const rootPrefix = `${UPLOADS_DIR}${path.sep}`;
+  if (!candidate.startsWith(rootPrefix)) {
+    return null;
+  }
+
+  if (fs.existsSync(candidate)) {
+    return candidate;
+  }
+
+  const baseOnly = path.basename(normalized);
+  if (baseOnly && baseOnly !== normalized) {
+    const legacyCandidate = path.join(UPLOADS_DIR, baseOnly);
+    if (fs.existsSync(legacyCandidate)) {
+      return legacyCandidate;
+    }
+  }
+
+  return null;
+}
+
 const redisConnection = {
   host: process.env.REDIS_HOST || '127.0.0.1',
   port: Number(process.env.REDIS_PORT || 6379),
@@ -148,17 +176,11 @@ const worker = new Worker(
         exportSettings,
         outputPath,
         overlayConcatPath,
-        resolveAssetPath: (asset) => {
-          const safeName = path.basename(asset.filename || '');
-          if (!safeName) return null;
-          const fullPath = path.join(UPLOADS_DIR, safeName);
-          return fs.existsSync(fullPath) ? fullPath : null;
-        },
+        resolveAssetPath: (asset) => resolveUploadFilePath(asset?.filename || ''),
       });
 
       let ffmpegArgs = plan.args;
 
-      // Only fall back to .ass if no WYSIWYG canvas overlay bundle was supplied
       if (!overlayConcatPath) {
         const validCaptions = (project.captions || []).filter(
           (c) =>

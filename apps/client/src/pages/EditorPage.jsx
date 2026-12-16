@@ -35,7 +35,7 @@ import { Button } from '@/components/common/Button';
 import { Panel } from '@/components/common/Panel';
 import { ShortcutsModal } from '@/components/common/ShortcutsModal';
 import { MediaBin } from '@/components/media/MediaBin';
-import { AiFeaturesPanel } from '@/components/ai/AiFeaturesPanel';
+import { AiFeaturesModal } from '@/components/ai/AiFeaturesModal';
 import { CropModal } from '@/components/crop/CropModal';
 import {
   DEFAULT_FACECAM_CONFIG,
@@ -49,6 +49,7 @@ import { VideoPreview } from '@/components/video-player/VideoPreview';
 import { Timeline } from '@/components/timeline/Timeline';
 import { ExportModal } from '@/components/export/ExportModal';
 import {
+  ALLOWED_EXTENSIONS,
   deleteAssetFile,
   extractFacecamAsset,
   fetchAssets,
@@ -59,18 +60,19 @@ import {
   getProject,
   saveProject,
 } from '@/services/projectsApi';
-import { getTranscript } from '@/services/transcriptsApi';
 import {
-  chunkCaptionsByMaxWords,
   resolveCaptionSyncSettings,
   splitCaptionPatchBySync,
 } from '@/utils/captionStyles';
-import { analyzeVideoFacecamScenes } from '@/utils/facecamDetector';
-import { AiFeaturesModal } from '@/components/ai/AiFeaturesModal';
+
+const API_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000/api/v1';
+
+const AUDIO_ACCEPT = '.mp3,.wav,.m4a,.aac,.ogg,.flac,.webm,audio/*';
 
 const RAIL_ITEMS = [
   { id: 'media', label: 'Media', icon: Film },
-  { id: 'ai', label: 'AI Features', icon: Sparkles },
+  { id: 'ai', label: 'AI Studio', icon: Sparkles },
   { id: 'crop', label: 'Crop', icon: Crop },
   { id: 'facecam', label: 'Facecam', icon: ScanFace },
   { id: 'text', label: 'Text', icon: Type },
@@ -78,6 +80,67 @@ const RAIL_ITEMS = [
 ];
 
 const r3 = (n) => Math.round(Number(n || 0) * 1000) / 1000;
+
+async function uploadTrackFile(file, projectId, kind = 'video') {
+  const attempts =
+    kind === 'audio'
+      ? [
+          { url: `${API_BASE_URL}/assets/upload-audio`, field: 'audio' },
+          { url: `${API_BASE_URL}/assets/upload-audio`, field: 'file' },
+          { url: `${API_BASE_URL}/assets/upload`, field: 'file' },
+          { url: `${API_BASE_URL}/assets/upload`, field: 'video' },
+          { url: `${API_BASE_URL}/assets`, field: 'file' },
+        ]
+      : [
+          { url: `${API_BASE_URL}/assets/upload`, field: 'file' },
+          { url: `${API_BASE_URL}/assets/upload`, field: 'video' },
+          { url: `${API_BASE_URL}/assets`, field: 'file' },
+          { url: `${API_BASE_URL}/assets`, field: 'video' },
+        ];
+
+  let lastError = 'Failed to upload file.';
+  for (const att of attempts) {
+    const fd = new FormData();
+    fd.append(att.field, file);
+    if (projectId) fd.append('projectId', projectId);
+
+    const res = await fetch(att.url, { method: 'POST', body: fd });
+    const data = await res.json().catch(() => null);
+    if (res.ok && data) {
+      return data.asset || data;
+    }
+    lastError = data?.error || `Upload failed (${res.status})`;
+    if (
+      res.status !== 400 &&
+      res.status !== 404 &&
+      res.status !== 405 &&
+      res.status !== 500
+    ) {
+      break;
+    }
+  }
+  throw new Error(lastError);
+}
+
+function isAssetReferencedOnTimeline(doc, assetId) {
+  if (!assetId) return false;
+  const inClips = (doc.clips || []).some((c) => c.assetId === assetId);
+  if (inClips) return true;
+  return (doc.audioClips || []).some((a) => a.assetId === assetId);
+}
+
+function pruneUnusedHiddenAssets(doc) {
+  const assets = doc.assets || {};
+  let changed = false;
+  const nextAssets = { ...assets };
+  for (const [id, asset] of Object.entries(assets)) {
+    if (asset?.hiddenInBin && !isAssetReferencedOnTimeline(doc, id)) {
+      delete nextAssets[id];
+      changed = true;
+    }
+  }
+  return changed ? { ...doc, assets: nextAssets } : doc;
+}
 
 function createAudioFromClip(clip, assetsMap) {
   const asset = assetsMap?.[clip.assetId];
@@ -123,10 +186,6 @@ function getMaxTimelineDuration(clips = [], audioClips = []) {
   return Math.max(maxV, maxA);
 }
 
-/**
- * Turns analyzed scenes into contiguous non-overlapping segments covering [spanStart, spanEnd]
- * and merges adjacent non-facecam scenes so V1 stays clean with zero black-bar gaps.
- */
 function buildContiguousSceneSegments(scenes, spanStart, spanEnd, fallbackBox) {
   const startB = r3(Math.max(0, Number(spanStart) || 0));
   const endB = r3(Math.max(startB + 0.1, Number(spanEnd) || startB + 0.1));
@@ -215,10 +274,6 @@ function buildContiguousSceneSegments(scenes, spanStart, spanEnd, fallbackBox) {
   return compact;
 }
 
-/**
- * Restores V1 segments belonging to a removed facecamGroupId back to full frame,
- * merging contiguous V1 segments back into a single clip if they haven't been rearranged.
- */
 function restoreV1ForRemovedGroup(clips, groupId) {
   if (!groupId) return clips;
 
@@ -419,22 +474,22 @@ function trimVideoClipWithLinkedAudio(doc, clipId, range) {
   const nextClips = (doc.clips || []).map((c) =>
     c.id === clipId
       ? {
-        ...c,
-        sourceStart: nextStart,
-        sourceEnd: nextEnd,
-        timelineStart: nextTimelineStart,
-      }
+          ...c,
+          sourceStart: nextStart,
+          sourceEnd: nextEnd,
+          timelineStart: nextTimelineStart,
+        }
       : c
   );
 
   const nextAudio = (doc.audioClips || []).map((ac) =>
     ac.linkedClipId === clipId
       ? {
-        ...ac,
-        sourceStart: nextStart,
-        sourceEnd: nextEnd,
-        timelineStart: nextTimelineStart,
-      }
+          ...ac,
+          sourceStart: nextStart,
+          sourceEnd: nextEnd,
+          timelineStart: nextTimelineStart,
+        }
       : ac
   );
 
@@ -597,7 +652,12 @@ function trimSideAudioClipInPlace(doc, audioClipId, splitTime, side) {
   const nextAudio = [...list];
   nextAudio[idx] =
     side === 'left'
-      ? { ...ac, linkedClipId: null, sourceStart: splitSrc, timelineStart: r3(t) }
+      ? {
+          ...ac,
+          linkedClipId: null,
+          sourceStart: splitSrc,
+          timelineStart: r3(t),
+        }
       : { ...ac, linkedClipId: null, sourceEnd: splitSrc };
 
   return { project: { ...doc, audioClips: nextAudio }, changed: true };
@@ -701,7 +761,12 @@ export default function EditorPage() {
   const [loadError, setLoadError] = useState(null);
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState(null);
+  const [isUploadingTrackFile, setIsUploadingTrackFile] = useState(false);
   const lastSavedJsonRef = useRef('');
+
+  const trackVideoInputRef = useRef(null);
+  const trackAudioInputRef = useRef(null);
+  const pendingTrackTargetRef = useRef({ section: 'V', laneIdx: 0 });
 
   const [trimDraftProject, setTrimDraftProject] = useState(null);
   const activeProject = trimDraftProject || project;
@@ -709,7 +774,9 @@ export default function EditorPage() {
 
   const initialPanelState = location.state?.initialPanel;
   const [activePanel, setActivePanel] = useState(() =>
-    initialPanelState === 'captions' ? 'ai' : initialPanelState || 'media'
+    initialPanelState === 'captions' || initialPanelState === 'ai'
+      ? 'media'
+      : initialPanelState || 'media'
   );
   const [aiSubTab, setAiSubTab] = useState(() =>
     initialPanelState === 'captions' ? 'captions' : 'clips'
@@ -820,11 +887,19 @@ export default function EditorPage() {
 
         const scopedMap = {};
         for (const asset of scopedAssets) {
-          scopedMap[asset.assetId] = asset;
+          const prevFlag = loadedProject.assets?.[asset.assetId]?.hiddenInBin;
+          scopedMap[asset.assetId] = prevFlag
+            ? { ...asset, hiddenInBin: true }
+            : asset;
         }
         for (const clip of loadedProject.clips || []) {
           if (loadedProject.assets?.[clip.assetId] && !scopedMap[clip.assetId]) {
             scopedMap[clip.assetId] = loadedProject.assets[clip.assetId];
+          }
+        }
+        for (const ac of loadedProject.audioClips || []) {
+          if (loadedProject.assets?.[ac.assetId] && !scopedMap[ac.assetId]) {
+            scopedMap[ac.assetId] = loadedProject.assets[ac.assetId];
           }
         }
 
@@ -850,7 +925,10 @@ export default function EditorPage() {
         setTimelineTime(0);
 
         const firstAssetId =
-          hydrated.clips[0]?.assetId || Object.keys(hydrated.assets)[0] || null;
+          hydrated.clips[0]?.assetId ||
+          Object.values(hydrated.assets).find((a) => !a.hiddenInBin)?.assetId ||
+          Object.keys(hydrated.assets)[0] ||
+          null;
         setActiveAssetId(firstAssetId);
       } catch (err) {
         if (active) {
@@ -874,18 +952,19 @@ export default function EditorPage() {
     setIsSaving(true);
     setSaveError(null);
     try {
-      const res = await saveProject(project.id, project);
+      const cleanedToSave = pruneUnusedHiddenAssets(project);
+      const res = await saveProject(project.id, cleanedToSave);
       const merged = {
         ...res.project,
         captions: Array.isArray(res.project.captions)
           ? res.project.captions
-          : project.captions || [],
+          : cleanedToSave.captions || [],
         textOverlays: Array.isArray(res.project.textOverlays)
           ? res.project.textOverlays
-          : project.textOverlays || [],
+          : cleanedToSave.textOverlays || [],
         audioClips: Array.isArray(res.project.audioClips)
           ? res.project.audioClips
-          : project.audioClips || [],
+          : cleanedToSave.audioClips || [],
       };
       lastSavedJsonRef.current = JSON.stringify(merged);
       setHistory((prev) => ({ ...prev, present: merged }));
@@ -898,16 +977,17 @@ export default function EditorPage() {
     }
   }, [project, isSaving]);
 
-  const assetsList = Object.values(activeProject.assets);
-  const videoAssets = assetsList.filter((a) => !isAudioOnlyAsset(a));
-  const externalAudioAssets = assetsList.filter((a) => isAudioOnlyAsset(a));
+  const assetsList = Object.values(activeProject.assets || {});
+  const visibleAssets = assetsList.filter((a) => !a?.hiddenInBin);
+  const videoAssets = visibleAssets.filter((a) => !isAudioOnlyAsset(a));
+  const externalAudioAssets = visibleAssets.filter((a) => isAudioOnlyAsset(a));
   const activeAsset = activeAssetId ? activeProject.assets[activeAssetId] : null;
   const selectedVideoClip =
     activeProject.clips.find((c) => c.id === selectedClipId) || null;
 
   const commitProject = useCallback((updater) => {
     setHistory((prev) => {
-      const next = updater(prev.present);
+      const next = pruneUnusedHiddenAssets(updater(prev.present));
       return pushHistory(prev, next);
     });
   }, []);
@@ -975,12 +1055,12 @@ export default function EditorPage() {
           nextCaptions = nextCaptions.map((cap) =>
             cap.id === targetId
               ? {
-                ...cap,
-                style: {
-                  ...(cap.style || {}),
-                  ...effectiveLocal,
-                },
-              }
+                  ...cap,
+                  style: {
+                    ...(cap.style || {}),
+                    ...effectiveLocal,
+                  },
+                }
               : cap
           );
         }
@@ -988,15 +1068,15 @@ export default function EditorPage() {
         const nextSettings =
           globalKeys.length > 0
             ? {
-              ...(present.settings || {}),
-              ...(effectiveGlobal.templateId
-                ? { captionStyle: effectiveGlobal.templateId }
-                : {}),
-              captionTheme: {
-                ...(present.settings?.captionTheme || {}),
-                ...effectiveGlobal,
-              },
-            }
+                ...(present.settings || {}),
+                ...(effectiveGlobal.templateId
+                  ? { captionStyle: effectiveGlobal.templateId }
+                  : {}),
+                captionTheme: {
+                  ...(present.settings?.captionTheme || {}),
+                  ...effectiveGlobal,
+                },
+              }
             : present.settings;
 
         return {
@@ -1038,49 +1118,56 @@ export default function EditorPage() {
   }, []);
 
   const handleAssetAdded = (newAsset) => {
+    const visibleAsset = { ...newAsset, hiddenInBin: false };
     setHistory((prev) => ({
       ...prev,
-      present: registerAsset(prev.present, newAsset),
+      present: registerAsset(prev.present, visibleAsset),
     }));
-    if (!isAudioOnlyAsset(newAsset)) {
-      setActiveAssetId(newAsset.assetId);
+    if (!isAudioOnlyAsset(visibleAsset)) {
+      setActiveAssetId(visibleAsset.assetId);
     }
   };
 
+  // Safe Delete: if asset is currently on timeline, remove from Media Bin only without wiping timeline or breaking playback.
+  // If unused on timeline, delete from local uploads directory immediately.
   const handleDeleteAsset = useCallback(
     (assetId) => {
       if (!assetId) return;
-      setIsPlaying(false);
-      deleteAssetFile(assetId, projectRef.current.id).catch(() => { });
-      commitProject((prev) => {
-        const nextAssets = { ...(prev.assets || {}) };
-        delete nextAssets[assetId];
+      const current = projectRef.current;
+      const usedOnTimeline = isAssetReferencedOnTimeline(current, assetId);
 
-        const nextClips = (prev.clips || []).filter(
-          (c) => c.assetId !== assetId
-        );
-        const nextAudioClips = (prev.audioClips || []).filter(
-          (a) => a.assetId !== assetId
-        );
-        const nextCaptions = (prev.captions || []).filter(
-          (cap) => cap.assetId !== assetId
-        );
+      if (usedOnTimeline) {
+        commitProject((prev) => {
+          const existing = prev.assets?.[assetId];
+          if (!existing) return prev;
+          return {
+            ...prev,
+            assets: {
+              ...prev.assets,
+              [assetId]: { ...existing, hiddenInBin: true },
+            },
+          };
+        });
+      } else {
+        setIsPlaying(false);
+        deleteAssetFile(assetId, current.id).catch(() => {});
 
-        return {
-          ...prev,
-          assets: nextAssets,
-          clips: nextClips,
-          audioClips: nextAudioClips,
-          captions: nextCaptions,
-        };
-      });
+        commitProject((prev) => {
+          const nextAssets = { ...(prev.assets || {}) };
+          delete nextAssets[assetId];
+          return {
+            ...prev,
+            assets: nextAssets,
+          };
+        });
+      }
 
       setActiveAssetId((curr) => {
         if (curr !== assetId) return curr;
-        const remaining = Object.keys(projectRef.current.assets || {}).filter(
-          (id) => id !== assetId
+        const remaining = Object.values(current.assets || {}).filter(
+          (a) => a && a.assetId !== assetId && !a.hiddenInBin
         );
-        return remaining[0] || null;
+        return remaining[0]?.assetId || null;
       });
     },
     [commitProject]
@@ -1104,20 +1191,24 @@ export default function EditorPage() {
   };
 
   const handleAddExternalAudioToTimeline = useCallback(
-    (asset) => {
+    (asset, targetTrackIdx = null) => {
       if (!asset) return;
+      let createdId = null;
       commitProject((prev) => {
         const existing = Array.isArray(prev.audioClips) ? prev.audioClips : [];
         const hasA1 = existing.some((a) => (Number(a.trackIndex) || 0) === 0);
+        const lane =
+          targetTrackIdx != null ? Number(targetTrackIdx) || 0 : hasA1 ? 1 : 0;
+        createdId = `aud_ext_${Date.now().toString(36)}`;
         const newAudio = {
-          id: `aud_ext_${Date.now().toString(36)}`,
+          id: createdId,
           linkedClipId: null,
           assetId: asset.assetId,
           title: asset.name || 'External Audio',
           sourceStart: 0,
           sourceEnd: Number(asset.duration) || 10,
           timelineStart: r3(Math.max(0, timelineTime)),
-          trackIndex: hasA1 ? 1 : 0,
+          trackIndex: lane,
           volume: 1,
           muted: false,
           speed: 1,
@@ -1131,11 +1222,115 @@ export default function EditorPage() {
           audioClips: [...existing, newAudio],
         };
       });
+      if (createdId) selectOnlyAudio(createdId);
     },
-    [commitProject, timelineTime]
+    [commitProject, timelineTime, selectOnlyAudio]
   );
 
-  // Pure Cropping Handler (never alters Facecam layerRect)
+  // Direct Track Right-Click Add Handlers (V, A, T)
+  const handleRequestAddVideoToTrack = useCallback((laneIdx) => {
+    setIsPlaying(false);
+    pendingTrackTargetRef.current = {
+      section: 'V',
+      laneIdx: Number(laneIdx) || 0,
+    };
+    trackVideoInputRef.current?.click();
+  }, []);
+
+  const handleRequestAddAudioToTrack = useCallback((laneIdx) => {
+    setIsPlaying(false);
+    pendingTrackTargetRef.current = {
+      section: 'A',
+      laneIdx: Number(laneIdx) || 0,
+    };
+    trackAudioInputRef.current?.click();
+  }, []);
+
+  const handleTrackVideoFilePicked = useCallback(
+    async (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+
+      const targetLane = Number(pendingTrackTargetRef.current?.laneIdx) || 0;
+      setIsUploadingTrackFile(true);
+      setSaveError(null);
+      try {
+        const uploaded = await uploadTrackFile(
+          file,
+          projectRef.current.id,
+          'video'
+        );
+        if (!uploaded?.assetId) {
+          throw new Error('Uploaded video returned invalid metadata.');
+        }
+
+        const dur = Math.max(0.25, Number(uploaded.duration) || 5);
+        const startAt = r3(Math.max(0, timelineTime));
+        const clipId = `clip_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+
+        commitProject((prev) => {
+          const withAsset = registerAsset(prev, uploaded);
+          const newClip = {
+            id: clipId,
+            assetId: uploaded.assetId,
+            title: uploaded.name || file.name,
+            sourceStart: 0,
+            sourceEnd: dur,
+            timelineStart: startAt,
+            trackIndex: targetLane,
+            volume: 1,
+            muted: false,
+          };
+          const linkedAudio = createAudioFromClip(newClip, withAsset.assets);
+          return {
+            ...withAsset,
+            clips: [...(withAsset.clips || []), newClip],
+            audioClips: linkedAudio
+              ? [...(withAsset.audioClips || []), linkedAudio]
+              : withAsset.audioClips || [],
+          };
+        });
+
+        setActiveAssetId(uploaded.assetId);
+        selectOnlyClip(clipId);
+      } catch (err) {
+        setSaveError(err.message || 'Video upload failed.');
+      } finally {
+        setIsUploadingTrackFile(false);
+      }
+    },
+    [commitProject, timelineTime, selectOnlyClip]
+  );
+
+  const handleTrackAudioFilePicked = useCallback(
+    async (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+
+      const targetLane = Number(pendingTrackTargetRef.current?.laneIdx) || 0;
+      setIsUploadingTrackFile(true);
+      setSaveError(null);
+      try {
+        const uploaded = await uploadTrackFile(
+          file,
+          projectRef.current.id,
+          'audio'
+        );
+        if (!uploaded?.assetId) {
+          throw new Error('Uploaded audio returned invalid metadata.');
+        }
+        handleAddExternalAudioToTimeline(uploaded, targetLane);
+      } catch (err) {
+        setSaveError(err.message || 'Audio upload failed.');
+      } finally {
+        setIsUploadingTrackFile(false);
+      }
+    },
+    [handleAddExternalAudioToTimeline]
+  );
+
   const handleApplyCrop = useCallback(
     (nextCrop, { applyToAll = false, clipId = null } = {}) => {
       const isReset = !nextCrop || nextCrop.mode === 'fill';
@@ -1172,7 +1367,6 @@ export default function EditorPage() {
     [commitProject]
   );
 
-  // Optional: Save a cropped copy of the clip directly to Media Bin
   const handleCreateCroppedAsset = useCallback(
     async ({ asset, clip = null, box }) => {
       if (!asset || !box) return null;
@@ -1192,7 +1386,6 @@ export default function EditorPage() {
     [commitProject]
   );
 
-  // Live-update existing V2 Facecam clip (or entire multi-scene group) without creating duplicates
   const handleUpdateFacecamLayout = useCallback(
     ({
       facecamClipId = null,
@@ -1215,7 +1408,6 @@ export default function EditorPage() {
         const parentId = sourceClipId || targetFc?.sourceClipId || null;
 
         const nextClips = allClips.map((c) => {
-          // Multi-scene group update: keep non-facecam V1 segments 100% full-screen (zero black bars)
           if (resolvedGroupId && c.facecamGroupId === resolvedGroupId) {
             if (c.role === 'facecam') {
               return {
@@ -1238,7 +1430,6 @@ export default function EditorPage() {
             return c;
           }
 
-          // Legacy single-clip update
           if (facecamClipId && c.id === facecamClipId) {
             return {
               ...c,
@@ -1269,7 +1460,6 @@ export default function EditorPage() {
     []
   );
 
-  // Remove a single facecam clip or an entire multi-scene facecam group cleanly
   const handleRemoveFacecam = useCallback(
     (target) => {
       setIsPlaying(false);
@@ -1345,10 +1535,6 @@ export default function EditorPage() {
     [commitProject]
   );
 
-  // Universal Facecam Generator:
-  // - If `scenes` are supplied: extracts standalone MP4s ONLY for overlay_facecam scenes
-  //   and splits V1 cleanly so fullscreen/multi-speaker/no-face scenes stay 100% clean.
-  // - If no `scenes` (manual single-box mode): creates or updates V2 in place.
   const handleGenerateFacecam = useCallback(
     async ({
       asset,
@@ -1364,7 +1550,7 @@ export default function EditorPage() {
       const { facecamRect, gameplayRect } =
         buildFacecamLayoutRects(facecamConfig);
 
-      // --- PATH A: Universal Multi-Scene Segmented Generation ---
+      // Path A: Universal Multi-Scene Segmented Generation
       if (Array.isArray(scenes) && scenes.length > 0) {
         const currentClips = projectRef.current.clips || [];
         const oldGroupId =
@@ -1374,14 +1560,14 @@ export default function EditorPage() {
 
         const existingGroupV1 = oldGroupId
           ? currentClips
-            .filter(
-              (c) => c.role !== 'facecam' && c.facecamGroupId === oldGroupId
-            )
-            .sort(
-              (a, b) =>
-                (Number(a.timelineStart) || 0) -
-                (Number(b.timelineStart) || 0)
-            )
+              .filter(
+                (c) => c.role !== 'facecam' && c.facecamGroupId === oldGroupId
+              )
+              .sort(
+                (a, b) =>
+                  (Number(a.timelineStart) || 0) -
+                  (Number(b.timelineStart) || 0)
+              )
           : [];
 
         const anchorV1 = existingGroupV1[0] || sourceClip || null;
@@ -1394,10 +1580,10 @@ export default function EditorPage() {
         const spanEnd =
           existingGroupV1.length > 0
             ? Number(
-              existingGroupV1[existingGroupV1.length - 1].sourceEnd ??
-              asset.duration ??
-              0
-            )
+                existingGroupV1[existingGroupV1.length - 1].sourceEnd ??
+                  asset.duration ??
+                  0
+              )
             : sourceClip
               ? Number(sourceClip.sourceEnd ?? asset.duration ?? 0)
               : Number(asset.duration ?? 0);
@@ -1416,7 +1602,6 @@ export default function EditorPage() {
         const facecamSegs = segments.filter((s) => s.needsFacecam);
 
         if (facecamSegs.length === 0) {
-          // Cleanly clear any previously generated facecams if user disabled all scenes
           if (oldGroupId || existingFacecamClip) {
             handleRemoveFacecam({
               clipId: existingFacecamClip?.id || null,
@@ -1478,7 +1663,6 @@ export default function EditorPage() {
             return next;
           }
 
-          // Remove old clips from the replaced V1 / old facecam group
           const preservedClips = (next.clips || []).filter((c) => {
             if (replacedV1Ids.has(c.id)) return false;
             if (oldGroupId && c.facecamGroupId === oldGroupId) return false;
@@ -1495,7 +1679,6 @@ export default function EditorPage() {
             return true;
           });
 
-          // Keep audio continuous on A1 (unlink from split V1 ids so there are zero audio cuts)
           const nextAudioClips = (next.audioClips || []).map((ac) =>
             ac.linkedClipId && replacedV1Ids.has(ac.linkedClipId)
               ? { ...ac, linkedClipId: null }
@@ -1515,7 +1698,6 @@ export default function EditorPage() {
                 ? anchorV1.id
                 : `clip_sc_${tsTag}_${idx + 1}`;
 
-            // Build V1 segment (only apply gameplayRect when this segment actually has a V2 facecam)
             if (anchorV1) {
               const v1Clip = {
                 id: v1Id,
@@ -1596,7 +1778,7 @@ export default function EditorPage() {
         };
       }
 
-      // --- PATH B: Manual Single-Box Generation / Re-Crop ---
+      // Path B: Manual Single-Box Generation / Re-Crop
       if (!box) return null;
 
       const createdAsset = await extractFacecamAsset(asset.assetId, {
@@ -1637,20 +1819,20 @@ export default function EditorPage() {
             nextClips = nextClips.map((c) =>
               c.id === existingFacecamClip.id
                 ? {
-                  ...c,
-                  role: 'facecam',
-                  sourceClipId: sourceClip?.id || c.sourceClipId || null,
-                  assetId: createdAsset.assetId,
-                  title: createdAsset.name,
-                  sourceStart: 0,
-                  sourceEnd: Number(createdAsset.duration) || 1,
-                  timelineStart: sourceClip
-                    ? Number(sourceClip.timelineStart ?? 0)
-                    : c.timelineStart,
-                  facecamBox: box,
-                  facecamConfig,
-                  layerRect: facecamRect,
-                }
+                    ...c,
+                    role: 'facecam',
+                    sourceClipId: sourceClip?.id || c.sourceClipId || null,
+                    assetId: createdAsset.assetId,
+                    title: createdAsset.name,
+                    sourceStart: 0,
+                    sourceEnd: Number(createdAsset.duration) || 1,
+                    timelineStart: sourceClip
+                      ? Number(sourceClip.timelineStart ?? 0)
+                      : c.timelineStart,
+                    facecamBox: box,
+                    facecamConfig,
+                    layerRect: facecamRect,
+                  }
                 : c
             );
           } else {
@@ -1713,11 +1895,7 @@ export default function EditorPage() {
   );
 
   const appendHighlightClips = useCallback(
-    async (
-      asset,
-      highlightList,
-      { syncCaptions = true, autoFacecam = false } = {}
-    ) => {
+    async (asset, highlightList) => {
       if (
         !asset ||
         !Array.isArray(highlightList) ||
@@ -1726,26 +1904,8 @@ export default function EditorPage() {
         return;
       }
 
-      const [transcript, sceneAnalysis] = await Promise.all([
-        syncCaptions
-          ? getTranscript(asset.assetId).catch(() => null)
-          : Promise.resolve(null),
-        autoFacecam
-          ? analyzeVideoFacecamScenes(asset, {
-            sampleStart: highlightList[0]?.start ?? 0,
-            sampleEnd: highlightList[0]?.end ?? asset.duration,
-          }).catch(() => null)
-          : Promise.resolve(null),
-      ]);
-
-      const segments = Array.isArray(transcript?.segments)
-        ? transcript.segments
-        : [];
-
       let next = registerAsset(projectRef.current, asset);
       const appendedAudio = [];
-      const appendedCaptions = [];
-      let capCounter = 1;
       let firstAddedClip = null;
 
       for (const hl of highlightList) {
@@ -1759,91 +1919,18 @@ export default function EditorPage() {
         });
         next = updateClipTitle(next, rawAdded.id, hl.title || asset.name);
 
-        if (sceneAnalysis?.primaryFacecamBox) {
-          next = {
-            ...next,
-            clips: next.clips.map((c) =>
-              c.id === rawAdded.id
-                ? { ...c, facecamBox: sceneAnalysis.primaryFacecamBox }
-                : c
-            ),
-          };
-        }
-
         const finalClip = next.clips.find((c) => c.id === rawAdded.id);
         if (!finalClip) continue;
         if (!firstAddedClip) firstAddedClip = finalClip;
 
         const audioClip = createAudioFromClip(finalClip, next.assets);
         if (audioClip) appendedAudio.push(audioClip);
-
-        if (syncCaptions && segments.length > 0) {
-          const cStart = Number(finalClip.sourceStart ?? 0);
-          const cEnd = Number(finalClip.sourceEnd ?? asset.duration);
-          const tStart = Number(finalClip.timelineStart ?? 0);
-
-          for (const seg of segments) {
-            const sStart = Number(seg.start ?? 0);
-            const sEnd = Number(seg.end ?? 0);
-            if (sEnd <= cStart || sStart >= cEnd) continue;
-
-            const overlapStart = Math.max(sStart, cStart);
-            const overlapEnd = Math.min(sEnd, cEnd);
-            if (overlapEnd - overlapStart < 0.08) continue;
-
-            const text = String(seg.text || '').trim();
-            if (!text) continue;
-
-            const mappedWords = Array.isArray(seg.words)
-              ? seg.words
-                .filter(
-                  (w) =>
-                    Number(w.end ?? 0) > cStart &&
-                    Number(w.start ?? 0) < cEnd &&
-                    String(w.word || '').trim().length > 0
-                )
-                .map((w) => ({
-                  word: String(w.word).trim(),
-                  start: r3(
-                    tStart + (Math.max(Number(w.start), cStart) - cStart)
-                  ),
-                  end: r3(
-                    tStart + (Math.min(Number(w.end), cEnd) - cStart)
-                  ),
-                }))
-              : [];
-
-            appendedCaptions.push({
-              id: `cap_${Date.now().toString(36)}_${capCounter++}`,
-              clipId: finalClip.id,
-              assetId: asset.assetId,
-              trackIndex: 0,
-              start: r3(tStart + (overlapStart - cStart)),
-              end: r3(tStart + (overlapEnd - cStart)),
-              text,
-              words: mappedWords,
-            });
-          }
-        }
       }
 
       next = {
         ...next,
         audioClips: [...(next.audioClips || []), ...appendedAudio],
       };
-
-      if (appendedCaptions.length > 0) {
-        const chunkedNew = chunkCaptionsByMaxWords(appendedCaptions, 4);
-        const existingCaptions = Array.isArray(next.captions)
-          ? next.captions
-          : [];
-        next = {
-          ...next,
-          captions: [...existingCaptions, ...chunkedNew].sort(
-            (a, b) => a.start - b.start
-          ),
-        };
-      }
 
       setHistory((prev) => pushHistory(prev, next));
       setActiveAssetId(asset.assetId);
@@ -1852,41 +1939,23 @@ export default function EditorPage() {
         setIsPlaying(false);
         setTimelineTime(Number(firstAddedClip.timelineStart) || 0);
       }
-
-      // Scene-aware Auto Facecam: only extracts V2 clips for true overlay_facecam scenes
-      if (
-        autoFacecam &&
-        sceneAnalysis?.hasAnyFacecam &&
-        Array.isArray(sceneAnalysis.scenes) &&
-        firstAddedClip
-      ) {
-        handleGenerateFacecam({
-          asset,
-          sourceClip: firstAddedClip,
-          box: sceneAnalysis.primaryFacecamBox,
-          scenes: sceneAnalysis.scenes,
-          facecamConfig: DEFAULT_FACECAM_CONFIG,
-          placeOnTimeline: true,
-        }).catch(() => { });
-      }
     },
-    [selectOnlyClip, handleGenerateFacecam]
+    [selectOnlyClip]
   );
 
-  const handleReviewHighlight = useCallback(async (asset, highlight) => {
+  const handleReviewHighlight = useCallback((asset, highlight) => {
     setIsPlaying(false);
     setReviewTarget({ asset, highlight });
-    const tx = await getTranscript(asset.assetId).catch(() => null);
-    setReviewSegments(Array.isArray(tx?.segments) ? tx.segments : []);
+    setReviewSegments([]);
   }, []);
 
   const handleAddHighlight = useCallback(
-    (asset, highlight, opts) => appendHighlightClips(asset, [highlight], opts),
+    (asset, highlight) => appendHighlightClips(asset, [highlight]),
     [appendHighlightClips]
   );
 
   const handleAddAllHighlights = useCallback(
-    (asset, highlights, opts) => appendHighlightClips(asset, highlights, opts),
+    (asset, highlights) => appendHighlightClips(asset, highlights),
     [appendHighlightClips]
   );
 
@@ -2130,10 +2199,10 @@ export default function EditorPage() {
         audioClips:
           patch.timelineStart !== undefined
             ? (prev.present.audioClips || []).map((ac) =>
-              ac.linkedClipId === clipId
-                ? { ...ac, timelineStart: patch.timelineStart }
-                : ac
-            )
+                ac.linkedClipId === clipId
+                  ? { ...ac, timelineStart: patch.timelineStart }
+                  : ac
+              )
             : prev.present.audioClips || [],
       },
     }));
@@ -2152,10 +2221,10 @@ export default function EditorPage() {
       const nextAudioClips = (prev.present.audioClips || []).map((ac) =>
         ac.id === audioClipId
           ? {
-            ...ac,
-            ...patch,
-            ...(isDirectTimingEdit ? { linkedClipId: null } : {}),
-          }
+              ...ac,
+              ...patch,
+              ...(isDirectTimingEdit ? { linkedClipId: null } : {}),
+            }
           : ac
       );
 
@@ -2167,10 +2236,10 @@ export default function EditorPage() {
         nextClips = prev.present.clips.map((c) =>
           c.id === target.linkedClipId
             ? {
-              ...c,
-              ...(patch.volume !== undefined ? { volume: patch.volume } : {}),
-              ...(patch.muted !== undefined ? { muted: patch.muted } : {}),
-            }
+                ...c,
+                ...(patch.volume !== undefined ? { volume: patch.volume } : {}),
+                ...(patch.muted !== undefined ? { muted: patch.muted } : {}),
+              }
             : c
         );
       }
@@ -2269,7 +2338,7 @@ export default function EditorPage() {
   }, []);
 
   const handleAddCaption = useCallback(
-    (atTime) => {
+    (atTime, trackIndex = 0) => {
       const total = getMaxTimelineDuration(
         activeProject.clips,
         activeProject.audioClips
@@ -2279,7 +2348,7 @@ export default function EditorPage() {
 
       const newCap = {
         id: `cap_${Date.now().toString(36)}`,
-        trackIndex: 0,
+        trackIndex: Number(trackIndex) || 0,
         start,
         end: Math.max(start + 0.5, end),
         text: 'New caption',
@@ -2292,6 +2361,7 @@ export default function EditorPage() {
           captions: [...list, newCap].sort((a, b) => a.start - b.start),
         };
       });
+      setShowCaptions(true);
       selectOnlyCaption(newCap.id);
     },
     [
@@ -2320,7 +2390,12 @@ export default function EditorPage() {
       );
       const item = {
         id: `txt_${Date.now().toString(36)}`,
-        trackIndex: hasCaptionsOnT1 ? 1 : 0,
+        trackIndex:
+          overlayData?.trackIndex != null
+            ? Number(overlayData.trackIndex) || 0
+            : hasCaptionsOnT1
+              ? 1
+              : 0,
         ...overlayData,
       };
       commitProject((prev) => ({
@@ -2330,6 +2405,41 @@ export default function EditorPage() {
       selectOnlyOverlay(item.id);
     },
     [commitProject, selectOnlyOverlay]
+  );
+
+  const handleAddTextToTrack = useCallback(
+    (laneIdx) => {
+      setIsPlaying(false);
+      const total = getMaxTimelineDuration(
+        activeProject.clips,
+        activeProject.audioClips
+      );
+      const start = r3(Math.max(0, Number(timelineTime) || 0));
+      const end = r3(
+        Math.max(start + 0.5, Math.min(total > start ? total : start + 3, start + 3))
+      );
+      handleAddTextOverlay({
+        trackIndex: Number(laneIdx) || 0,
+        text: 'New Text',
+        start,
+        end,
+        x: 50,
+        y: 22,
+        fontSize: 36,
+        color: '#ffffff',
+        boxWidth: 84,
+      });
+      setActivePanel('text');
+    },
+    [activeProject.clips, activeProject.audioClips, timelineTime, handleAddTextOverlay]
+  );
+
+  const handleAddCaptionToTrack = useCallback(
+    (laneIdx) => {
+      setIsPlaying(false);
+      handleAddCaption(timelineTime, laneIdx);
+    },
+    [timelineTime, handleAddCaption]
   );
 
   const handleUpdateTextOverlay = useCallback((overlayId, patch) => {
@@ -2463,14 +2573,14 @@ export default function EditorPage() {
               kind === 'overlays'
                 ? prev.captions || []
                 : (prev.captions || []).filter(
-                  (c) => (Number(c.trackIndex) || 0) !== targetLane
-                ),
+                    (c) => (Number(c.trackIndex) || 0) !== targetLane
+                  ),
             textOverlays:
               kind === 'captions'
                 ? prev.textOverlays || []
                 : (prev.textOverlays || []).filter(
-                  (o) => (Number(o.trackIndex) || 0) !== targetLane
-                ),
+                    (o) => (Number(o.trackIndex) || 0) !== targetLane
+                  ),
           };
         }
 
@@ -2552,15 +2662,15 @@ export default function EditorPage() {
             audioClips: (prev.audioClips || []).map((a) =>
               (Number(a.trackIndex) || 0) === targetLane
                 ? {
-                  ...a,
-                  volume: 1,
-                  muted: false,
-                  speed: 1,
-                  preservePitch: true,
-                  fadeIn: 0,
-                  fadeOut: 0,
-                  compressor: { enabled: false, preset: 'off' },
-                }
+                    ...a,
+                    volume: 1,
+                    muted: false,
+                    speed: 1,
+                    preservePitch: true,
+                    fadeIn: 0,
+                    fadeOut: 0,
+                    compressor: { enabled: false, preset: 'off' },
+                  }
                 : a
             ),
           };
@@ -2601,7 +2711,7 @@ export default function EditorPage() {
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        handleSave().catch(() => { });
+        handleSave().catch(() => {});
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
@@ -2628,6 +2738,7 @@ export default function EditorPage() {
         isExportOpen ||
         isCropModalOpen ||
         isFacecamModalOpen ||
+        isAiModalOpen ||
         isShortcutsOpen ||
         reviewTarget
       ) {
@@ -2715,29 +2826,19 @@ export default function EditorPage() {
     isExportOpen,
     isCropModalOpen,
     isFacecamModalOpen,
+    isAiModalOpen,
     isShortcutsOpen,
     reviewTarget,
     handleSave,
     handleUndo,
     handleRedo,
     handleSplitAtTime,
+    handleTrimSideAtTime,
     handleDeleteSelected,
     clearSelections,
   ]);
 
   const handleRailClick = (panelId) => {
-    if (panelId === 'crop') {
-      setIsPlaying(false);
-      setIsFacecamModalOpen(false);
-      setIsCropModalOpen(true);
-      return;
-    }
-    if (panelId === 'facecam') {
-      setIsPlaying(false);
-      setIsCropModalOpen(false);
-      setIsFacecamModalOpen(true);
-      return;
-    }
     if (panelId === 'ai') {
       setIsPlaying(false);
       setIsCropModalOpen(false);
@@ -2745,12 +2846,29 @@ export default function EditorPage() {
       setIsAiModalOpen(true);
       return;
     }
+    if (panelId === 'crop') {
+      setIsPlaying(false);
+      setIsAiModalOpen(false);
+      setIsFacecamModalOpen(false);
+      setIsCropModalOpen(true);
+      return;
+    }
+    if (panelId === 'facecam') {
+      setIsPlaying(false);
+      setIsAiModalOpen(false);
+      setIsCropModalOpen(false);
+      setIsFacecamModalOpen(true);
+      return;
+    }
     setActivePanel((current) => (current === panelId ? null : panelId));
   };
 
   const activeRailItem = RAIL_ITEMS.find(
     (item) =>
-      item.id === activePanel && item.id !== 'crop' && item.id !== 'facecam' && item.id !== 'ai'
+      item.id === activePanel &&
+      item.id !== 'ai' &&
+      item.id !== 'crop' &&
+      item.id !== 'facecam'
   );
 
   if (isLoadingProject) {
@@ -2779,6 +2897,22 @@ export default function EditorPage() {
 
   return (
     <div className="h-screen w-screen overflow-hidden bg-canvas text-text-primary flex flex-col p-1.5 gap-1.5">
+      {/* Hidden File Pickers for Track Right-Click Add Video / Add Audio */}
+      <input
+        ref={trackVideoInputRef}
+        type="file"
+        accept={ALLOWED_EXTENSIONS.join(',')}
+        onChange={handleTrackVideoFilePicked}
+        className="hidden"
+      />
+      <input
+        ref={trackAudioInputRef}
+        type="file"
+        accept={AUDIO_ACCEPT}
+        onChange={handleTrackAudioFilePicked}
+        className="hidden"
+      />
+
       {/* 1. Top Studio Bar */}
       <header className="h-11 shrink-0 rounded-xl bg-base border border-border-subtle px-3 flex items-center justify-between gap-4">
         <div className="flex items-center gap-2 min-w-0">
@@ -2805,15 +2939,27 @@ export default function EditorPage() {
             className="h-7 px-2 rounded-lg bg-transparent hover:bg-interactive focus:bg-interactive border border-transparent focus:border-border-strong font-display text-[13px] font-semibold text-text-primary w-52 truncate focus:outline-none"
           />
           <span
-            className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${saveError
-              ? 'text-status-error border-status-error/40 bg-red-500/10'
-              : isDirty
-                ? 'text-amber-400 border-amber-400/30 bg-amber-400/10'
-                : 'text-text-muted border-border-subtle bg-elevated'
-              }`}
+            className={`text-[11px] font-medium px-2 py-0.5 rounded-full border flex items-center gap-1 ${
+              isUploadingTrackFile
+                ? 'text-sky-300 border-sky-400/35 bg-sky-500/10'
+                : saveError
+                  ? 'text-status-error border-status-error/40 bg-red-500/10'
+                  : isDirty
+                    ? 'text-amber-400 border-amber-400/30 bg-amber-400/10'
+                    : 'text-text-muted border-border-subtle bg-elevated'
+            }`}
             title={saveError || undefined}
           >
-            {saveError ? 'Save Error' : isDirty ? 'Unsaved' : 'Saved'}
+            {isUploadingTrackFile && (
+              <Loader2 size={10} className="animate-spin" />
+            )}
+            {isUploadingTrackFile
+              ? 'Uploading...'
+              : saveError
+                ? 'Error'
+                : isDirty
+                  ? 'Unsaved'
+                  : 'Saved'}
           </span>
         </div>
 
@@ -2848,10 +2994,11 @@ export default function EditorPage() {
                 key={ratio}
                 type="button"
                 onClick={() => updateProjectSettings({ aspectRatio: ratio })}
-                className={`px-2 py-0.5 rounded-md text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${aspectRatio === ratio
-                  ? 'bg-white text-[#09090b] font-semibold'
-                  : 'text-text-secondary hover:text-text-primary'
-                  }`}
+                className={`px-2 py-0.5 rounded-md text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${
+                  aspectRatio === ratio
+                    ? 'bg-white text-[#09090b] font-semibold'
+                    : 'text-text-secondary hover:text-text-primary'
+                }`}
               >
                 {ratio}
               </button>
@@ -2873,7 +3020,7 @@ export default function EditorPage() {
             variant="secondary"
             size="compact"
             disabled={isSaving || !isDirty}
-            onClick={() => handleSave().catch(() => { })}
+            onClick={() => handleSave().catch(() => {})}
             title="Save project (Ctrl+S)"
           >
             {isSaving ? (
@@ -2912,22 +3059,27 @@ export default function EditorPage() {
           className="w-12 shrink-0 rounded-xl bg-base border border-border-subtle flex flex-col items-center py-2 gap-1.5"
         >
           {RAIL_ITEMS.map(({ id, label, icon: Icon }) => {
+            const isModalItem =
+              id === 'ai' || id === 'crop' || id === 'facecam';
             const isActive =
-              id === 'crop'
-                ? isCropModalOpen
-                : id === 'facecam'
-                  ? isFacecamModalOpen
-                  : activePanel === id;
+              id === 'ai'
+                ? isAiModalOpen
+                : id === 'crop'
+                  ? isCropModalOpen
+                  : id === 'facecam'
+                    ? isFacecamModalOpen
+                    : activePanel === id;
             return (
               <button
                 key={id}
                 type="button"
                 onClick={() => handleRailClick(id)}
-                title={`${label}${id === 'crop' || id === 'facecam' ? ' (open tool)' : isActive ? ' (click to collapse)' : ''}`}
-                className={`relative w-9 h-9 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${isActive
-                  ? 'bg-white text-[#09090b]'
-                  : 'text-text-secondary hover:text-text-primary hover:bg-white/[0.06]'
-                  }`}
+                title={`${label}${isModalItem ? ' (open window)' : isActive ? ' (click to collapse)' : ''}`}
+                className={`relative w-9 h-9 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
+                  isActive
+                    ? 'bg-white text-[#09090b]'
+                    : 'text-text-secondary hover:text-text-primary hover:bg-white/[0.06]'
+                }`}
               >
                 <Icon size={16} strokeWidth={1.8} />
               </button>
@@ -2949,35 +3101,6 @@ export default function EditorPage() {
                 onAssetAdded={handleAssetAdded}
                 onDeleteAsset={handleDeleteAsset}
                 onAddToTimeline={handleAddToTimeline}
-              />
-            ) : activeRailItem.id === 'ai' ? (
-              <AiFeaturesPanel
-                activeSubTab={aiSubTab}
-                onChangeSubTab={setAiSubTab}
-                assets={videoAssets}
-                activeAssetId={activeAssetId}
-                timelineClips={activeProject.clips}
-                onReviewHighlight={handleReviewHighlight}
-                onAddHighlight={handleAddHighlight}
-                onAddAllHighlights={handleAddAllHighlights}
-                project={activeProject}
-                timelineTime={timelineTime}
-                selectedCaptionId={selectedCaptionId}
-                showCaptions={showCaptions}
-                captionSync={captionSync}
-                onChangeCaptionSync={handleChangeCaptionSync}
-                onToggleShowCaptions={() => setShowCaptions((v) => !v)}
-                onSelectCaption={selectOnlyCaption}
-                onSeek={(nextTime) => {
-                  setIsPlaying(false);
-                  setTimelineTime(nextTime);
-                }}
-                onReplaceCaptions={handleReplaceCaptions}
-                onUpdateCaption={handleUpdateCaption}
-                onAddCaption={handleAddCaption}
-                onDeleteCaption={handleDeleteCaption}
-                onPatchCaptionStyle={handlePatchCaptionStyle}
-                onResetCaptionStyleOverride={handleResetCaptionStyleOverride}
               />
             ) : activeRailItem.id === 'text' ? (
               <TextOverlayPanel
@@ -3022,7 +3145,6 @@ export default function EditorPage() {
           onDeleteOverlay={handleDeleteTextOverlay}
           onSelectCaption={(id) => {
             selectOnlyCaption(id);
-            setActivePanel('ai');
             setAiSubTab('captions');
           }}
           onUpdateCaption={handleUpdateCaption}
@@ -3039,10 +3161,12 @@ export default function EditorPage() {
       <Timeline
         project={activeProject}
         timelineTime={timelineTime}
+        isPlaying={isPlaying}
         selectedClipId={selectedClipId}
         selectedAudioClipId={selectedAudioClipId}
         selectedCaptionId={selectedCaptionId}
         selectedOverlayId={selectedOverlayId}
+        showCaptions={showCaptions}
         activeTool={activeTool}
         snapEnabled={snapEnabled}
         zoom={zoom}
@@ -3059,7 +3183,6 @@ export default function EditorPage() {
         }}
         onSelectCaption={(id) => {
           selectOnlyCaption(id);
-          setActivePanel('ai');
           setAiSubTab('captions');
         }}
         onSelectOverlay={(id) => {
@@ -3073,11 +3196,13 @@ export default function EditorPage() {
         onApplyCrop={handleApplyCrop}
         onOpenCropModal={() => {
           setIsPlaying(false);
+          setIsAiModalOpen(false);
           setIsFacecamModalOpen(false);
           setIsCropModalOpen(true);
         }}
         onOpenFacecamModal={() => {
           setIsPlaying(false);
+          setIsAiModalOpen(false);
           setIsCropModalOpen(false);
           setIsFacecamModalOpen(true);
         }}
@@ -3087,6 +3212,15 @@ export default function EditorPage() {
           );
           if (ac) selectOnlyAudio(ac.id);
         }}
+        onToggleShowCaptions={() => setShowCaptions((v) => !v)}
+        onAddVideoToTrack={handleRequestAddVideoToTrack}
+        onAddAudioToTrack={handleRequestAddAudioToTrack}
+        onAddTextToTrack={handleAddTextToTrack}
+        onAddCaptionToTrack={handleAddCaptionToTrack}
+        onResetTimeline={handleResetTimeline}
+        onClearTrack={handleClearTrack}
+        onToggleMuteTrack={handleToggleMuteTrack}
+        onResetTrackEffects={handleResetTrackEffects}
         onSplitAtTime={handleSplitAtTime}
         onSplitLeftAtTime={(t) => handleTrimSideAtTime(t, 'left')}
         onSplitRightAtTime={(t) => handleTrimSideAtTime(t, 'right')}
@@ -3097,12 +3231,6 @@ export default function EditorPage() {
         onTrimPreview={handleTrimPreview}
         onTrimCommit={handleTrimCommit}
         onDeleteSelected={handleDeleteSelected}
-        showCaptions={showCaptions}
-        onToggleShowCaptions={() => setShowCaptions((v) => !v)}
-        onResetTimeline={handleResetTimeline}
-        onClearTrack={handleClearTrack}
-        onToggleMuteTrack={handleToggleMuteTrack}
-        onResetTrackEffects={handleResetTrackEffects}
       />
 
       <ExportModal
@@ -3180,14 +3308,16 @@ export default function EditorPage() {
         onChangeCaptionStyle={(s) =>
           handlePatchCaptionStyle({ templateId: s }, null)
         }
-        onAddClip={(asset, hl) =>
-          handleAddHighlight(asset, hl, { syncCaptions: true })
-        }
+        onAddClip={(asset, hl) => handleAddHighlight(asset, hl)}
         onEditInTimeline={(asset, hl) => {
-          handleAddHighlight(asset, hl, { syncCaptions: true });
+          handleAddHighlight(asset, hl);
+          setReviewTarget(null);
+          setIsAiModalOpen(false);
         }}
         onExportClip={async (asset, hl) => {
-          await handleAddHighlight(asset, hl, { syncCaptions: true });
+          await handleAddHighlight(asset, hl);
+          setReviewTarget(null);
+          setIsAiModalOpen(false);
           setIsExportOpen(true);
         }}
         onClose={() => setReviewTarget(null)}

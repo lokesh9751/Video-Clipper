@@ -13,6 +13,7 @@ const IMPORT_CANCEL_CHANNEL = 'clipper:import:cancel';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '../../../..');
 const UPLOADS_DIR = path.join(REPO_ROOT, 'apps', 'api', 'uploads');
+const PROJECTS_UPLOADS_DIR = path.join(UPLOADS_DIR, 'projects');
 const VENV_SCRIPTS_DIR = path.join(
   REPO_ROOT,
   'services',
@@ -28,6 +29,12 @@ const CUSTOM_YTDLP_BIN = process.env.YTDLP_PATH || '';
 const FFMPEG_BIN = process.env.FFMPEG_PATH || '';
 
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+function sanitizeProjectId(projectId) {
+  return path
+    .basename(String(projectId || '').trim())
+    .replace(/[^a-zA-Z0-9_-]/g, '');
+}
 
 const redisConnection = {
   host: process.env.REDIS_HOST || '127.0.0.1',
@@ -88,7 +95,14 @@ function buildFormatSelector(quality) {
   return `bv*[height<=${h}][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=${h}][ext=mp4]+ba[ext=m4a]/bv*[height<=${h}]+ba/b[height<=${h}]/b`;
 }
 
-function runYtDlp({ importId, url, outputTemplate, options, onProgress, onStage }) {
+function runYtDlp({
+  importId,
+  url,
+  outputTemplate,
+  options,
+  onProgress,
+  onStage,
+}) {
   return new Promise((resolve, reject) => {
     const ytdlpArgs = [
       '--no-playlist',
@@ -176,9 +190,7 @@ function runYtDlp({ importId, url, outputTemplate, options, onProgress, onStage 
         resolve({ cancelled: true });
       } else if (code !== 0) {
         reject(
-          new Error(
-            stderrBuf.trim() || `yt-dlp exited with code ${code}.`
-          )
+          new Error(stderrBuf.trim() || `yt-dlp exited with code ${code}.`)
         );
       } else {
         resolve({ cancelled: false });
@@ -187,8 +199,8 @@ function runYtDlp({ importId, url, outputTemplate, options, onProgress, onStage 
   });
 }
 
-async function findDownloadedFile(prefix) {
-  const entries = await fsp.readdir(UPLOADS_DIR);
+async function findDownloadedFile(targetDir, prefix) {
+  const entries = await fsp.readdir(targetDir);
   const candidates = entries.filter(
     (name) =>
       name.startsWith(`${prefix}.`) &&
@@ -200,12 +212,12 @@ async function findDownloadedFile(prefix) {
   return mp4 || candidates[0] || null;
 }
 
-async function cleanupPartialFiles(prefix) {
+async function cleanupPartialFiles(targetDir, prefix) {
   try {
-    const entries = await fsp.readdir(UPLOADS_DIR);
+    const entries = await fsp.readdir(targetDir);
     for (const name of entries) {
       if (name.startsWith(`${prefix}.`)) {
-        await fsp.unlink(path.join(UPLOADS_DIR, name)).catch(() => {});
+        await fsp.unlink(path.join(targetDir, name)).catch(() => {});
       }
     }
   } catch {
@@ -229,8 +241,14 @@ const mediaImportWorker = new Worker(
       [importId]
     );
 
+    const safeProjectId = sanitizeProjectId(projectId);
+    const targetDir = safeProjectId
+      ? path.join(PROJECTS_UPLOADS_DIR, safeProjectId)
+      : UPLOADS_DIR;
+    await fsp.mkdir(targetDir, { recursive: true });
+
     const assetId = crypto.randomUUID();
-    const outputTemplate = path.join(UPLOADS_DIR, `${assetId}.%(ext)s`);
+    const outputTemplate = path.join(targetDir, `${assetId}.%(ext)s`);
 
     try {
       const result = await runYtDlp({
@@ -258,7 +276,7 @@ const mediaImportWorker = new Worker(
       });
 
       if (result.cancelled || (await isCancelledInDb(importId))) {
-        await cleanupPartialFiles(assetId);
+        await cleanupPartialFiles(targetDir, assetId);
         return;
       }
 
@@ -267,16 +285,18 @@ const mediaImportWorker = new Worker(
         [importId]
       );
 
-      const finalFilename = await findDownloadedFile(assetId);
-      if (!finalFilename) {
-        throw new Error('Download completed, but no output media file was found.');
+      const finalBasename = await findDownloadedFile(targetDir, assetId);
+      if (!finalBasename) {
+        throw new Error(
+          'Download completed, but no output media file was found.'
+        );
       }
 
-      const fullPath = path.join(UPLOADS_DIR, finalFilename);
+      const fullPath = path.join(targetDir, finalBasename);
       const stat = await fsp.stat(fullPath);
       const meta = await probeMedia(fullPath);
 
-      const ext = path.extname(finalFilename).toLowerCase();
+      const ext = path.extname(finalBasename).toLowerCase();
       const mimeType =
         ext === '.webm'
           ? 'video/webm'
@@ -287,8 +307,11 @@ const mediaImportWorker = new Worker(
               : 'video/mp4';
 
       const displayName =
-        String(title || finalFilename).trim().slice(0, 255) || finalFilename;
-      const publicUrl = `/uploads/${finalFilename}`;
+        String(title || finalBasename).trim().slice(0, 255) || finalBasename;
+      const storedFilename = safeProjectId
+        ? `projects/${safeProjectId}/${finalBasename}`
+        : finalBasename;
+      const publicUrl = `/uploads/${storedFilename}`;
 
       await pool.query(
         `INSERT INTO assets (
@@ -298,7 +321,7 @@ const mediaImportWorker = new Worker(
         [
           assetId,
           displayName,
-          finalFilename,
+          storedFilename,
           mimeType,
           publicUrl,
           Number(meta.duration || 0),
@@ -331,9 +354,11 @@ const mediaImportWorker = new Worker(
         [assetId, importId]
       );
 
-      console.log(`[worker] Completed URL import ${importId} -> asset ${assetId}`);
+      console.log(
+        `[worker] Completed URL import ${importId} -> asset ${assetId} (${storedFilename})`
+      );
     } catch (err) {
-      await cleanupPartialFiles(assetId);
+      await cleanupPartialFiles(targetDir, assetId);
       await pool.query(
         `UPDATE media_imports
          SET status = 'failed', error_message = ?

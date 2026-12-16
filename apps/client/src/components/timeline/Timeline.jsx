@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -9,6 +9,7 @@ import {
   Film,
   Magnet,
   MousePointer2,
+  Plus,
   RotateCcw,
   ScanFace,
   Scissors,
@@ -33,6 +34,8 @@ import {
 
 const BASE_PX_PER_SEC = 56;
 const SNAP_INCREMENT = 0.25;
+const HEADER_W = 74;
+const RULER_H = 28;
 
 const V_ROW_H = 44;
 const A_ROW_H = 38;
@@ -54,9 +57,18 @@ function getAudioDuration(ac) {
   return srcDur / speed;
 }
 
+function getRulerTickConfig(pxPerSec) {
+  if (pxPerSec >= 110) return { major: 1, minorDivs: 4 };
+  if (pxPerSec >= 65) return { major: 2, minorDivs: 4 };
+  if (pxPerSec >= 35) return { major: 2, minorDivs: 2 };
+  if (pxPerSec >= 18) return { major: 5, minorDivs: 5 };
+  return { major: 10, minorDivs: 5 };
+}
+
 export function Timeline({
   project,
   timelineTime,
+  isPlaying = false,
   selectedClipId,
   selectedAudioClipId = null,
   selectedCaptionId,
@@ -82,6 +94,10 @@ export function Timeline({
   onOpenFacecamModal,
   onSelectLinkedAudio,
   onToggleShowCaptions,
+  onAddVideoToTrack,
+  onAddAudioToTrack,
+  onAddTextToTrack,
+  onAddCaptionToTrack,
   onResetTimeline,
   onClearTrack,
   onToggleMuteTrack,
@@ -97,7 +113,13 @@ export function Timeline({
   onTrimCommit,
   onDeleteSelected,
 }) {
-  const trackAreaRef = useRef(null);
+  const scrollRef = useRef(null);
+  const isScrubbingRulerRef = useRef(false);
+  const isAutoScrollingRef = useRef(false);
+  const userScrollPauseUntilRef = useRef(0);
+  const prevTimeRef = useRef(timelineTime);
+  const prevPxPerSecRef = useRef(BASE_PX_PER_SEC * (zoom / 100));
+
   const [dragSection, setDragSection] = useState(null);
   const [showCompDetails, setShowCompDetails] = useState(false);
   const [trackMenu, setTrackMenu] = useState(null);
@@ -187,10 +209,91 @@ export function Timeline({
     (m, item) => Math.max(m, Number(item.end || 0)),
     0
   );
-  const timelineSpan = Math.max(12, maxClipEnd, maxAudioEnd, maxTextEnd) + 4;
+  const timelineSpan = Math.max(12, maxClipEnd, maxAudioEnd, maxTextEnd) + 6;
 
   const pxPerSec = BASE_PX_PER_SEC * (zoom / 100);
   const contentWidth = Math.max(760, Math.ceil(timelineSpan * pxPerSec));
+  const playheadX = Math.max(0, timelineTime * pxPerSec);
+
+  const setProgrammaticScrollLeft = (el, nextLeft) => {
+    const clamped = Math.max(0, nextLeft);
+    if (Math.abs(el.scrollLeft - clamped) < 0.5) return;
+    isAutoScrollingRef.current = true;
+    el.scrollLeft = clamped;
+    window.requestAnimationFrame(() => {
+      isAutoScrollingRef.current = false;
+    });
+  };
+
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    const prevPx = prevPxPerSecRef.current;
+    prevPxPerSecRef.current = pxPerSec;
+    if (!el || Math.abs(prevPx - pxPerSec) < 0.001) return;
+
+    const viewportW = Math.max(120, el.clientWidth - HEADER_W);
+    const maxScroll = Math.max(0, contentWidth - viewportW);
+    const prevPlayheadX = timelineTime * prevPx;
+    const screenOffset = prevPlayheadX - el.scrollLeft;
+
+    const desiredOffset =
+      screenOffset >= 0 && screenOffset <= viewportW
+        ? screenOffset
+        : viewportW * 0.35;
+
+    const nextLeft = Math.max(
+      0,
+      Math.min(maxScroll, timelineTime * pxPerSec - desiredOffset)
+    );
+    setProgrammaticScrollLeft(el, nextLeft);
+  }, [pxPerSec, contentWidth, timelineTime]);
+
+  useEffect(() => {
+    if (isPlaying) {
+      userScrollPauseUntilRef.current = 0;
+    }
+  }, [isPlaying]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    const prevT = prevTimeRef.current;
+    prevTimeRef.current = timelineTime;
+
+    if (!el || isScrubbingRulerRef.current) return;
+
+    const viewportW = Math.max(120, el.clientWidth - HEADER_W);
+    const maxScroll = Math.max(0, contentWidth - viewportW);
+    if (maxScroll <= 0) return;
+
+    const deltaT = timelineTime - prevT;
+    const isAdvancing = isPlaying || (deltaT > 0.0005 && deltaT < 0.25);
+
+    if (isAdvancing) {
+      if (performance.now() < userScrollPauseUntilRef.current) return;
+
+      const followAnchor = viewportW * 0.45;
+      if (playheadX > el.scrollLeft + followAnchor) {
+        const target = Math.min(maxScroll, playheadX - followAnchor);
+        setProgrammaticScrollLeft(el, target);
+      } else if (playheadX < el.scrollLeft + 12) {
+        const target = Math.max(0, playheadX - 24);
+        setProgrammaticScrollLeft(el, target);
+      }
+      return;
+    }
+
+    if (Math.abs(deltaT) > 0.001) {
+      const pad = Math.min(48, viewportW * 0.12);
+      if (playheadX < el.scrollLeft + pad) {
+        setProgrammaticScrollLeft(el, Math.max(0, playheadX - pad));
+      } else if (playheadX > el.scrollLeft + viewportW - pad) {
+        setProgrammaticScrollLeft(
+          el,
+          Math.min(maxScroll, playheadX - viewportW * 0.65)
+        );
+      }
+    }
+  }, [timelineTime, playheadX, isPlaying, contentWidth]);
 
   const snapTime = (t) => {
     if (!snapEnabled) return Math.round(t * 100) / 100;
@@ -198,11 +301,38 @@ export function Timeline({
   };
 
   const clientXToTime = (clientX) => {
-    const el = trackAreaRef.current;
+    const el = scrollRef.current;
     if (!el) return 0;
     const rect = el.getBoundingClientRect();
-    const x = clientX - rect.left + el.scrollLeft;
-    return Math.max(0, Math.min(timelineSpan, x / pxPerSec));
+    const xInTrack = clientX - rect.left + el.scrollLeft - HEADER_W;
+    return Math.max(0, Math.min(timelineSpan, xInTrack / pxPerSec));
+  };
+
+  const handleViewportScroll = () => {
+    if (isAutoScrollingRef.current || isScrubbingRulerRef.current) return;
+    if (isPlaying) {
+      userScrollPauseUntilRef.current = performance.now() + 1800;
+    }
+  };
+
+  const handleTimelineWheel = (e) => {
+    const el = scrollRef.current;
+    if (!el) return;
+
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      const step = e.deltaY < 0 ? 15 : -15;
+      onZoomChange(Math.max(40, Math.min(240, zoom + step)));
+      return;
+    }
+
+    if (e.shiftKey && Math.abs(e.deltaY) > 0) {
+      e.preventDefault();
+      if (isPlaying) {
+        userScrollPauseUntilRef.current = performance.now() + 1800;
+      }
+      el.scrollLeft += e.deltaY;
+    }
   };
 
   const openTrackContextMenu = (e, section, laneIdx) => {
@@ -217,16 +347,39 @@ export function Timeline({
   };
 
   const handleRulerPointerDown = (e) => {
+    if (e.button !== 0) return;
     e.preventDefault();
-    onSeek(snapTime(clientXToTime(e.clientX)));
+    isScrubbingRulerRef.current = true;
+    userScrollPauseUntilRef.current = 0;
+
+    const seekSmooth = (clientX) => {
+      const t = Math.round(clientXToTime(clientX) * 100) / 100;
+      onSeek(t);
+    };
+
+    seekSmooth(e.clientX);
 
     const onMove = (moveEvt) => {
-      onSeek(snapTime(clientXToTime(moveEvt.clientX)));
+      const el = scrollRef.current;
+      if (el) {
+        const rect = el.getBoundingClientRect();
+        const rightEdge = rect.right - 36;
+        const leftEdge = rect.left + HEADER_W + 36;
+        if (moveEvt.clientX > rightEdge) {
+          el.scrollLeft += Math.min(28, (moveEvt.clientX - rightEdge) * 0.45);
+        } else if (moveEvt.clientX < leftEdge) {
+          el.scrollLeft -= Math.min(28, (leftEdge - moveEvt.clientX) * 0.45);
+        }
+      }
+      seekSmooth(moveEvt.clientX);
     };
+
     const onUp = () => {
+      isScrubbingRulerRef.current = false;
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
     };
+
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
   };
@@ -481,13 +634,19 @@ export function Timeline({
     window.addEventListener('pointerup', onUp);
   };
 
-  const tickStep = pxPerSec >= 80 ? 1 : pxPerSec >= 40 ? 2 : 5;
-  const ticks = [];
-  for (let sec = 0; sec <= timelineSpan; sec += tickStep) {
-    ticks.push(sec);
+  const { major: majorStep, minorDivs } = getRulerTickConfig(pxPerSec);
+  const minorStep = majorStep / minorDivs;
+  const rulerMarks = [];
+  const totalMinorSteps = Math.ceil(timelineSpan / minorStep);
+  for (let i = 0; i <= totalMinorSteps; i++) {
+    const sec = Math.round(i * minorStep * 1000) / 1000;
+    if (sec > timelineSpan) break;
+    rulerMarks.push({
+      sec,
+      isMajor: i % minorDivs === 0,
+    });
   }
 
-  const playheadX = Math.max(0, timelineTime * pxPerSec);
   const hasSelection = Boolean(
     selectedClipId || selectedAudioClipId || selectedOverlayId || selectedCaptionId
   );
@@ -535,13 +694,12 @@ export function Timeline({
   const aLanes = Array.from({ length: aLaneCount }, (_, i) => i);
   const tLanes = Array.from({ length: tLaneCount }, (_, i) => i);
 
-  // Context Menu Computed Details
   const renderTrackContextMenu = () => {
     if (!trackMenu) return null;
 
     const { section, laneIdx, x, y } = trackMenu;
-    const menuWidth = 232;
-    const estHeight = 230;
+    const menuWidth = 236;
+    const estHeight = 285;
     const openUpward = y + estHeight > window.innerHeight - 12;
     const menuStyle = openUpward
       ? {
@@ -615,7 +773,6 @@ export function Timeline({
         onContextMenu={(e) => e.preventDefault()}
         className="fixed z-50 rounded-xl bg-[#141418]/98 backdrop-blur-md border border-white/15 shadow-[0_18px_48px_rgba(0,0,0,0.85)] py-1.5 text-[12px] text-text-primary overflow-hidden"
       >
-        {/* Track Header Tooltip Title */}
         <div className="px-3 py-1.5 border-b border-white/10 flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 min-w-0">
             {section === 'V' ? (
@@ -637,6 +794,20 @@ export function Timeline({
         {/* Video Track Actions */}
         {section === 'V' && (
           <div className="py-1 flex flex-col">
+            {onAddVideoToTrack && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => runAction(() => onAddVideoToTrack(laneIdx))}
+                  className="w-full px-3 py-1.5 text-left hover:bg-white/[0.08] flex items-center gap-2 text-white font-medium cursor-pointer"
+                >
+                  <Plus size={13} className="text-white shrink-0" />
+                  <span>Add Video to V{laneIdx + 1}...</span>
+                </button>
+                <div className="my-1 border-t border-white/10" />
+              </>
+            )}
+
             {laneVClips.length > 0 && (
               <button
                 type="button"
@@ -680,6 +851,20 @@ export function Timeline({
         {/* Audio Track Actions */}
         {section === 'A' && (
           <div className="py-1 flex flex-col">
+            {onAddAudioToTrack && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => runAction(() => onAddAudioToTrack(laneIdx))}
+                  className="w-full px-3 py-1.5 text-left hover:bg-emerald-500/15 flex items-center gap-2 text-emerald-200 font-medium cursor-pointer"
+                >
+                  <Plus size={13} className="text-emerald-300 shrink-0" />
+                  <span>Add Audio to A{laneIdx + 1}...</span>
+                </button>
+                <div className="my-1 border-t border-white/10" />
+              </>
+            )}
+
             <button
               type="button"
               disabled={laneAClips.length === 0}
@@ -723,6 +908,32 @@ export function Timeline({
         {/* Text & Captions Track Actions */}
         {section === 'T' && (
           <div className="py-1 flex flex-col">
+            {(onAddTextToTrack || onAddCaptionToTrack) && (
+              <>
+                {onAddTextToTrack && (
+                  <button
+                    type="button"
+                    onClick={() => runAction(() => onAddTextToTrack(laneIdx))}
+                    className="w-full px-3 py-1.5 text-left hover:bg-sky-500/15 flex items-center gap-2 text-sky-200 font-medium cursor-pointer"
+                  >
+                    <Plus size={13} className="text-sky-300 shrink-0" />
+                    <span>Add Text to T{laneIdx + 1}</span>
+                  </button>
+                )}
+                {onAddCaptionToTrack && (
+                  <button
+                    type="button"
+                    onClick={() => runAction(() => onAddCaptionToTrack(laneIdx))}
+                    className="w-full px-3 py-1.5 text-left hover:bg-amber-400/15 flex items-center gap-2 text-amber-200 font-medium cursor-pointer"
+                  >
+                    <Captions size={13} className="text-amber-300 shrink-0" />
+                    <span>Add Caption to T{laneIdx + 1}</span>
+                  </button>
+                )}
+                <div className="my-1 border-t border-white/10" />
+              </>
+            )}
+
             {onToggleShowCaptions && (
               <button
                 type="button"
@@ -773,7 +984,6 @@ export function Timeline({
           </div>
         )}
 
-        {/* Global Reset Footer */}
         <div className="border-t border-white/10 pt-1 mt-0.5">
           <button
             type="button"
@@ -896,7 +1106,7 @@ export function Timeline({
           <span className="hidden xl:inline text-[11px] font-medium text-text-muted">
             {activeTool === 'split'
               ? 'Click any V, A, or T clip to split'
-              : 'Right-click V/A/T track for options · Q/S/W split'}
+              : 'Right-click V/A/T track to add or clear · Q/S/W split'}
           </span>
 
           <div className="flex items-center gap-1.5">
@@ -904,7 +1114,7 @@ export function Timeline({
               variant="ghost"
               size="icon"
               onClick={() => onZoomChange(Math.max(40, zoom - 20))}
-              title="Zoom out"
+              title="Zoom out (Ctrl + Scroll)"
             >
               <ZoomOut size={13} />
             </Button>
@@ -922,7 +1132,7 @@ export function Timeline({
               variant="ghost"
               size="icon"
               onClick={() => onZoomChange(Math.min(240, zoom + 20))}
-              title="Zoom in"
+              title="Zoom in (Ctrl + Scroll)"
             >
               <ZoomIn size={13} />
             </Button>
@@ -938,7 +1148,7 @@ export function Timeline({
         <div className="px-3 py-1.5 shrink-0 border-b border-border-subtle bg-[#101016] flex items-center gap-2 text-[11px]">
           <div className="flex items-center gap-1.5 text-white font-medium min-w-0">
             {isSelectedFacecam ? (
-              <ScanFace size={12} className="text-amber-300 shrink-0" />
+              <ScanFace size={12} className="text-text-secondary shrink-0" />
             ) : (
               <Film size={12} className="text-text-secondary shrink-0" />
             )}
@@ -972,14 +1182,14 @@ export function Timeline({
             onClick={() => onOpenFacecamModal?.()}
             className={`h-6.5 px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
               linkedFacecamClip
-                ? 'bg-amber-400/20 text-amber-200 border-amber-400/50 hover:bg-amber-400/30 font-semibold'
-                : 'bg-elevated text-text-primary border-white/20 hover:border-amber-400/50 hover:text-amber-200'
+                ? 'bg-white text-[#09090b] border-white font-semibold'
+                : 'bg-elevated text-text-primary border-white/20 hover:border-white/50'
             }`}
           >
             <ScanFace size={12} />
             <span>Facecam</span>
             {activeFacecamMode && (
-              <span className="px-1.5 py-0.2 rounded bg-black/35 text-[10px] font-semibold text-amber-200">
+              <span className="px-1.5 py-0.2 rounded bg-black/15 text-[10px] font-semibold">
                 {FACECAM_MODE_LABELS[activeFacecamMode] || activeFacecamMode}
               </span>
             )}
@@ -1296,146 +1506,104 @@ export function Timeline({
         </div>
       )}
 
-      {/* Multi-Track Body (V -> A -> T) */}
-      <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden flex items-start bg-[#09090b]">
-        {/* Left Track Headers (Right-Click for Track Menu) */}
-        <div className="w-[74px] shrink-0 border-r border-border-subtle bg-[#0c0c0f] flex flex-col">
-          <div className="h-6 border-b border-border-subtle px-2 flex items-center text-[10px] font-medium text-text-muted sticky top-0 z-20 bg-[#0c0c0f]">
-            Time
+      {/* Single Unified Scroll Viewport (Sticky Top Timebar + Sticky Left Track Headers + Always-Visible Scrollbars) */}
+      <div
+        ref={scrollRef}
+        onScroll={handleViewportScroll}
+        onWheel={handleTimelineWheel}
+        className="flex-1 min-h-0 overflow-auto relative bg-[#09090b]"
+      >
+        <div
+          style={{ width: `${HEADER_W + contentWidth}px`, minWidth: '100%' }}
+          className="relative flex flex-col min-h-full"
+        >
+          {/* 1. Sticky Top Timebar Ruler Row */}
+          <div
+            style={{ height: `${RULER_H}px` }}
+            className="sticky top-0 z-30 flex shrink-0 border-b border-border-subtle bg-[#0e0e12]"
+          >
+            <div
+              style={{ width: `${HEADER_W}px` }}
+              className="sticky left-0 z-40 shrink-0 border-r border-border-subtle bg-[#0c0c0f] px-2 flex items-center text-[10px] font-medium text-text-muted"
+            >
+              Time
+            </div>
+
+            <div
+              onPointerDown={handleRulerPointerDown}
+              className="relative flex-1 cursor-ew-resize overflow-hidden"
+            >
+              {rulerMarks.map(({ sec, isMajor }) => (
+                <div
+                  key={sec}
+                  style={{ left: `${sec * pxPerSec}px` }}
+                  className={`absolute bottom-0 pointer-events-none ${
+                    isMajor
+                      ? 'top-0 border-l border-white/15 pl-1 flex items-center'
+                      : 'h-2 border-l border-white/10'
+                  }`}
+                >
+                  {isMajor && (
+                    <span className="tabular-nums text-[10px] text-text-muted leading-none">
+                      {formatDuration(sec)}
+                    </span>
+                  )}
+                </div>
+              ))}
+
+              <div
+                style={{ left: `${playheadX}px` }}
+                className="pointer-events-none absolute top-0 bottom-0 z-35"
+              >
+                <div
+                  style={{
+                    clipPath: 'polygon(0 0, 100% 0, 100% 58%, 50% 100%, 0 58%)',
+                  }}
+                  className="w-3 h-3.5 -ml-[6px] mt-1 bg-white shadow-[0_0_8px_rgba(255,255,255,0.65)]"
+                />
+                <div className="w-[1.5px] -ml-[0.75px] h-3 bg-white" />
+              </div>
+            </div>
           </div>
 
+          {/* 2. V — Video Stack Rows */}
           {vLanes.map((laneIdx) => {
+            const laneClips = clips.filter(
+              (c) => (Number(c.trackIndex) || 0) === laneIdx
+            );
+            const isDropTarget =
+              dragSection?.section === 'V' &&
+              dragSection.targetTrack === laneIdx;
             const isDropGhost =
               dragSection?.section === 'V' && laneIdx >= baseVCount;
             const isMenuOpen =
               trackMenu?.section === 'V' && trackMenu?.laneIdx === laneIdx;
+
             return (
               <div
-                key={`vh_${laneIdx}`}
-                onContextMenu={(e) => openTrackContextMenu(e, 'V', laneIdx)}
-                title={`Video Track V${laneIdx + 1} · Right-click for options`}
+                key={`v_row_${laneIdx}`}
                 style={{ height: `${V_ROW_H}px` }}
-                className={`border-b border-border-subtle px-2 flex items-center gap-1.5 text-[11px] font-medium cursor-context-menu transition-colors ${
-                  isMenuOpen
-                    ? 'bg-white/12 text-white'
-                    : isDropGhost
-                      ? 'text-white bg-white/[0.06]'
-                      : 'text-text-primary hover:bg-white/[0.04]'
-                }`}
+                className="flex shrink-0"
               >
-                <Film size={11} className="shrink-0" />
-                <span>{isDropGhost ? `+ V${laneIdx + 1}` : `V${laneIdx + 1}`}</span>
-              </div>
-            );
-          })}
-
-          {aLanes.map((laneIdx) => {
-            const isDropGhost =
-              dragSection?.section === 'A' && laneIdx >= baseACount;
-            const isMenuOpen =
-              trackMenu?.section === 'A' && trackMenu?.laneIdx === laneIdx;
-            const laneAudio = audioClips.filter(
-              (a) => (Number(a.trackIndex) || 0) === laneIdx
-            );
-            const allMuted =
-              laneAudio.length > 0 && laneAudio.every((a) => Boolean(a.muted));
-
-            return (
-              <div
-                key={`ah_${laneIdx}`}
-                onContextMenu={(e) => openTrackContextMenu(e, 'A', laneIdx)}
-                title={`Audio Track A${laneIdx + 1} · Right-click to mute or reset`}
-                style={{ height: `${A_ROW_H}px` }}
-                className={`border-b border-border-subtle px-2 flex items-center gap-1.5 text-[11px] font-medium cursor-context-menu transition-colors ${
-                  isMenuOpen
-                    ? 'bg-emerald-500/20 text-emerald-200'
-                    : allMuted
-                      ? 'text-red-300 bg-red-500/[0.06] hover:bg-red-500/12'
-                      : isDropGhost
-                        ? 'text-emerald-300 bg-emerald-500/10'
-                        : 'text-emerald-300 hover:bg-emerald-500/[0.06]'
-                }`}
-              >
-                {allMuted ? (
-                  <VolumeX size={11} className="shrink-0" />
-                ) : (
-                  <Volume2 size={11} className="shrink-0" />
-                )}
-                <span>{isDropGhost ? `+ A${laneIdx + 1}` : `A${laneIdx + 1}`}</span>
-              </div>
-            );
-          })}
-
-          {tLanes.map((laneIdx) => {
-            const isDropGhost =
-              dragSection?.section === 'T' && laneIdx >= baseTCount;
-            const isMenuOpen =
-              trackMenu?.section === 'T' && trackMenu?.laneIdx === laneIdx;
-            return (
-              <div
-                key={`th_${laneIdx}`}
-                onContextMenu={(e) => openTrackContextMenu(e, 'T', laneIdx)}
-                title={`Text & Captions T${laneIdx + 1} · Right-click to clear elements`}
-                style={{ height: `${T_ROW_H}px` }}
-                className={`border-b border-border-subtle px-2 flex items-center gap-1.5 text-[11px] font-medium cursor-context-menu transition-colors ${
-                  isMenuOpen
-                    ? 'bg-sky-500/20 text-sky-200'
-                    : isDropGhost
-                      ? 'text-sky-300 bg-sky-500/10'
-                      : 'text-sky-300 hover:bg-sky-500/[0.06]'
-                }`}
-              >
-                <Type size={11} className="shrink-0" />
-                <span>{isDropGhost ? `+ T${laneIdx + 1}` : `T${laneIdx + 1}`}</span>
-              </div>
-            );
-          })}
-        </div>
-
-        {/* Scrollable Track Lanes */}
-        <div
-          ref={trackAreaRef}
-          className="flex-1 min-w-0 overflow-x-auto overflow-y-hidden relative bg-[#09090b]"
-        >
-          <div
-            style={{ width: `${contentWidth}px` }}
-            className="relative flex flex-col"
-          >
-            {/* 1. Time Ruler */}
-            <div
-              onPointerDown={handleRulerPointerDown}
-              className="h-6 border-b border-border-subtle bg-[#0e0e12] relative cursor-ew-resize shrink-0"
-            >
-              {ticks.map((sec) => (
                 <div
-                  key={sec}
-                  style={{ left: `${sec * pxPerSec}px` }}
-                  className="absolute top-0 bottom-0 border-l border-white/10 pl-1 flex items-center pointer-events-none"
-                >
-                  <span className="tabular-nums text-[10px] text-text-muted">
-                    {formatDuration(sec)}
-                  </span>
-                </div>
-              ))}
-            </div>
-
-            {/* 2. V — Video Stack Section */}
-            {vLanes.map((laneIdx) => {
-              const laneClips = clips.filter(
-                (c) => (Number(c.trackIndex) || 0) === laneIdx
-              );
-              const isDropTarget =
-                dragSection?.section === 'V' &&
-                dragSection.targetTrack === laneIdx;
-              const isDropGhost =
-                dragSection?.section === 'V' && laneIdx >= baseVCount;
-
-              return (
-                <div
-                  key={`v_${laneIdx}`}
                   onContextMenu={(e) => openTrackContextMenu(e, 'V', laneIdx)}
-                  style={{ height: `${V_ROW_H}px` }}
-                  className={`border-b border-border-subtle relative shrink-0 transition-colors ${
+                  title={`Video Track V${laneIdx + 1} · Right-click to add video or clear`}
+                  style={{ width: `${HEADER_W}px` }}
+                  className={`sticky left-0 z-30 shrink-0 border-r border-b border-border-subtle px-2 flex items-center gap-1.5 text-[11px] font-medium cursor-context-menu transition-colors ${
+                    isMenuOpen
+                      ? 'bg-[#1f1f26] text-white'
+                      : isDropGhost
+                        ? 'text-white bg-[#141418]'
+                        : 'bg-[#0c0c0f] text-text-primary hover:bg-[#131318]'
+                  }`}
+                >
+                  <Film size={11} className="shrink-0" />
+                  <span>{isDropGhost ? `+ V${laneIdx + 1}` : `V${laneIdx + 1}`}</span>
+                </div>
+
+                <div
+                  onContextMenu={(e) => openTrackContextMenu(e, 'V', laneIdx)}
+                  className={`relative flex-1 border-b border-border-subtle transition-colors ${
                     isDropTarget
                       ? 'bg-white/[0.06]'
                       : isDropGhost
@@ -1519,26 +1687,56 @@ export function Timeline({
                     );
                   })}
                 </div>
-              );
-            })}
+              </div>
+            );
+          })}
 
-            {/* 3. A — Independent Audio Stack Section */}
-            {aLanes.map((laneIdx) => {
-              const laneAudio = audioClips.filter(
-                (a) => (Number(a.trackIndex) || 0) === laneIdx
-              );
-              const isDropTarget =
-                dragSection?.section === 'A' &&
-                dragSection.targetTrack === laneIdx;
-              const isDropGhost =
-                dragSection?.section === 'A' && laneIdx >= baseACount;
+          {/* 3. A — Independent Audio Stack Rows */}
+          {aLanes.map((laneIdx) => {
+            const laneAudio = audioClips.filter(
+              (a) => (Number(a.trackIndex) || 0) === laneIdx
+            );
+            const isDropTarget =
+              dragSection?.section === 'A' &&
+              dragSection.targetTrack === laneIdx;
+            const isDropGhost =
+              dragSection?.section === 'A' && laneIdx >= baseACount;
+            const isMenuOpen =
+              trackMenu?.section === 'A' && trackMenu?.laneIdx === laneIdx;
+            const allMuted =
+              laneAudio.length > 0 && laneAudio.every((a) => Boolean(a.muted));
 
-              return (
+            return (
+              <div
+                key={`a_row_${laneIdx}`}
+                style={{ height: `${A_ROW_H}px` }}
+                className="flex shrink-0"
+              >
                 <div
-                  key={`a_${laneIdx}`}
                   onContextMenu={(e) => openTrackContextMenu(e, 'A', laneIdx)}
-                  style={{ height: `${A_ROW_H}px` }}
-                  className={`border-b border-border-subtle relative shrink-0 transition-colors ${
+                  title={`Audio Track A${laneIdx + 1} · Right-click to add audio, mute or reset`}
+                  style={{ width: `${HEADER_W}px` }}
+                  className={`sticky left-0 z-30 shrink-0 border-r border-b border-border-subtle px-2 flex items-center gap-1.5 text-[11px] font-medium cursor-context-menu transition-colors ${
+                    isMenuOpen
+                      ? 'bg-[#12221b] text-emerald-200'
+                      : allMuted
+                        ? 'text-red-300 bg-[#1a0f11] hover:bg-[#241316]'
+                        : isDropGhost
+                          ? 'text-emerald-300 bg-[#0f1a15]'
+                          : 'bg-[#0c0c0f] text-emerald-300 hover:bg-[#101814]'
+                  }`}
+                >
+                  {allMuted ? (
+                    <VolumeX size={11} className="shrink-0" />
+                  ) : (
+                    <Volume2 size={11} className="shrink-0" />
+                  )}
+                  <span>{isDropGhost ? `+ A${laneIdx + 1}` : `A${laneIdx + 1}`}</span>
+                </div>
+
+                <div
+                  onContextMenu={(e) => openTrackContextMenu(e, 'A', laneIdx)}
+                  className={`relative flex-1 border-b border-border-subtle transition-colors ${
                     isDropTarget
                       ? 'bg-emerald-500/10'
                       : isDropGhost
@@ -1643,26 +1841,48 @@ export function Timeline({
                     );
                   })}
                 </div>
-              );
-            })}
+              </div>
+            );
+          })}
 
-            {/* 4. T — Unified Text & Captions Stack Section */}
-            {tLanes.map((laneIdx) => {
-              const laneItems = textItems.filter(
-                (item) => item.trackIndex === laneIdx
-              );
-              const isDropTarget =
-                dragSection?.section === 'T' &&
-                dragSection.targetTrack === laneIdx;
-              const isDropGhost =
-                dragSection?.section === 'T' && laneIdx >= baseTCount;
+          {/* 4. T — Unified Text & Captions Stack Rows */}
+          {tLanes.map((laneIdx) => {
+            const laneItems = textItems.filter(
+              (item) => item.trackIndex === laneIdx
+            );
+            const isDropTarget =
+              dragSection?.section === 'T' &&
+              dragSection.targetTrack === laneIdx;
+            const isDropGhost =
+              dragSection?.section === 'T' && laneIdx >= baseTCount;
+            const isMenuOpen =
+              trackMenu?.section === 'T' && trackMenu?.laneIdx === laneIdx;
 
-              return (
+            return (
+              <div
+                key={`t_row_${laneIdx}`}
+                style={{ height: `${T_ROW_H}px` }}
+                className="flex shrink-0"
+              >
                 <div
-                  key={`t_${laneIdx}`}
                   onContextMenu={(e) => openTrackContextMenu(e, 'T', laneIdx)}
-                  style={{ height: `${T_ROW_H}px` }}
-                  className={`border-b border-border-subtle relative shrink-0 transition-colors ${
+                  title={`Text & Captions T${laneIdx + 1} · Right-click to add text/caption or clear`}
+                  style={{ width: `${HEADER_W}px` }}
+                  className={`sticky left-0 z-30 shrink-0 border-r border-b border-border-subtle px-2 flex items-center gap-1.5 text-[11px] font-medium cursor-context-menu transition-colors ${
+                    isMenuOpen
+                      ? 'bg-[#101c26] text-sky-200'
+                      : isDropGhost
+                        ? 'text-sky-300 bg-[#0e151c]'
+                        : 'bg-[#0c0c0f] text-sky-300 hover:bg-[#10151c]'
+                  }`}
+                >
+                  <Type size={11} className="shrink-0" />
+                  <span>{isDropGhost ? `+ T${laneIdx + 1}` : `T${laneIdx + 1}`}</span>
+                </div>
+
+                <div
+                  onContextMenu={(e) => openTrackContextMenu(e, 'T', laneIdx)}
+                  className={`relative flex-1 border-b border-border-subtle transition-colors ${
                     isDropTarget
                       ? 'bg-sky-500/10'
                       : isDropGhost
@@ -1736,18 +1956,18 @@ export function Timeline({
                     );
                   })}
                 </div>
-              );
-            })}
+              </div>
+            );
+          })}
 
-            {/* Playhead Needle across V, A, and T */}
-            <div
-              style={{ left: `${playheadX}px` }}
-              className="pointer-events-none absolute top-0 bottom-0 z-30"
-            >
-              <div className="w-2.5 h-2.5 -ml-[5px] bg-white rotate-45 -mt-1 rounded-[1px]" />
-              <div className="w-[1.5px] -ml-[0.75px] h-full bg-white shadow-[0_0_8px_rgba(255,255,255,0.6)]" />
-            </div>
-          </div>
+          {/* Continuous Playhead Needle across V, A, and T */}
+          <div
+            style={{
+              left: `${HEADER_W + playheadX}px`,
+              top: `${RULER_H}px`,
+            }}
+            className="pointer-events-none absolute bottom-0 z-25 w-[1.5px] -ml-[0.75px] bg-white shadow-[0_0_8px_rgba(255,255,255,0.6)]"
+          />
         </div>
       </div>
 

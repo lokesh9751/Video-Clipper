@@ -1,11 +1,9 @@
 import { Router } from 'express';
-import path from 'node:path';
-import fs from 'node:fs';
 import { pool } from '../database/db.js';
 import { requestTranscription } from '../services/aiClient.js';
+import { resolveUploadFilePath } from '../utils/storagePaths.js';
 
 const router = Router();
-const UPLOADS_DIR = path.resolve(import.meta.dirname, '../../uploads');
 const AI_SERVICE_URL = (
   process.env.AI_SERVICE_URL || 'http://127.0.0.1:8000'
 ).replace(/\/+$/, '');
@@ -90,7 +88,6 @@ router.post('/:assetId', async (req, res) => {
       });
     }
 
-    // On Re-Analyze (force: true), pass previous ranges so AI finds fresh moments
     let excludeRanges = [];
     let nextVariation = 0;
     if (force && cached.length > 0) {
@@ -127,9 +124,8 @@ router.post('/:assetId', async (req, res) => {
       });
     }
 
-    const safeName = path.basename(asset.filename);
-    const fullPath = path.join(UPLOADS_DIR, safeName);
-    if (!fs.existsSync(fullPath)) {
+    const fullPath = resolveUploadFilePath(asset.filename);
+    if (!fullPath) {
       return res
         .status(404)
         .json({ error: 'Source video file is missing on disk.' });

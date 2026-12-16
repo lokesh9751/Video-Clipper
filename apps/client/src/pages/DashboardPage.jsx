@@ -18,7 +18,7 @@ import {
   CreateStudioView,
   STUDIO_RECIPES,
 } from '@/pages/CreateStudioView';
-import { ALLOWED_EXTENSIONS } from '@/services/assetsApi';
+import { ALLOWED_EXTENSIONS, resolveMediaUrl } from '@/services/assetsApi';
 import { createProject } from '@/services/projectsApi';
 import { formatDuration } from '@/utils/formatters';
 
@@ -67,6 +67,53 @@ function formatExactDateTime(msVal, dateStr) {
     hour: 'numeric',
     minute: '2-digit',
   });
+}
+
+function ProjectThumbnail({ src, title }) {
+  const imgRef = useRef(null);
+  const [loaded, setLoaded] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  // Handles cached images & React StrictMode double-effect without resetting loaded to false
+  useEffect(() => {
+    const img = imgRef.current;
+    if (img && img.complete && img.naturalWidth > 0) {
+      setLoaded(true);
+      setFailed(false);
+    }
+  }, [src]);
+
+  if (!src || failed) {
+    return (
+      <div className="h-10 w-10 rounded-xl bg-white/[0.04] border border-white/[0.07] flex items-center justify-center text-text-muted group-hover:text-text-primary group-hover:scale-105 transition-all">
+        <Video size={18} strokeWidth={1.6} />
+      </div>
+    );
+  }
+
+  return (
+    <>
+      {!loaded && (
+        <div className="absolute inset-0 bg-[#14141a] animate-pulse" />
+      )}
+      <img
+        ref={imgRef}
+        src={src}
+        alt={title || 'Project thumbnail'}
+        loading="lazy"
+        decoding="async"
+        onLoad={() => {
+          setLoaded(true);
+          setFailed(false);
+        }}
+        onError={() => setFailed(true)}
+        className={`w-full h-full object-cover transition-all duration-300 group-hover:scale-[1.03] ${
+          loaded ? 'opacity-100' : 'opacity-0'
+        }`}
+      />
+      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/55 via-transparent to-black/30" />
+    </>
+  );
 }
 
 function RecipeArtwork({ id }) {
@@ -146,7 +193,6 @@ export default function DashboardPage() {
     return () => window.clearInterval(id);
   }, []);
 
-  // Keep relative timestamps live every 15 seconds
   useEffect(() => {
     const id = window.setInterval(() => {
       setNowMs(Date.now());
@@ -494,6 +540,9 @@ export default function DashboardPage() {
                     proj.updatedAtMs,
                     updatedAt
                   );
+                  const thumbSrc = proj.thumbnailUrl
+                    ? resolveMediaUrl(proj.thumbnailUrl)
+                    : null;
 
                   return (
                     <div
@@ -510,15 +559,17 @@ export default function DashboardPage() {
                       className="group rounded-2xl bg-base hover:bg-elevated border border-border-subtle hover:border-border-strong overflow-hidden flex flex-col cursor-pointer transition-all"
                     >
                       <div className="aspect-video bg-[#0d0d11] border-b border-border-subtle relative flex items-center justify-center overflow-hidden">
-                        <div className="h-10 w-10 rounded-xl bg-white/[0.04] border border-white/[0.07] flex items-center justify-center text-text-muted group-hover:text-text-primary group-hover:scale-105 transition-all">
-                          <Video size={18} strokeWidth={1.6} />
-                        </div>
+                        <ProjectThumbnail
+                          key={thumbSrc || proj.id}
+                          src={thumbSrc}
+                          title={proj.title}
+                        />
 
-                        <span className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded-md bg-black/70 border border-white/10 text-[10px] font-mono text-text-secondary">
+                        <span className="absolute top-2.5 left-2.5 z-10 px-2 py-0.5 rounded-md bg-black/75 backdrop-blur-sm border border-white/10 text-[10px] font-mono text-text-secondary">
                           {clipCount} clip{clipCount === 1 ? '' : 's'}
                         </span>
 
-                        <span className="absolute bottom-2.5 right-2.5 px-1.5 py-0.5 rounded-md bg-black/75 border border-white/10 text-[10px] font-mono tabular-timecode text-text-primary">
+                        <span className="absolute bottom-2.5 right-2.5 z-10 px-1.5 py-0.5 rounded-md bg-black/75 backdrop-blur-sm border border-white/10 text-[10px] font-mono tabular-timecode text-text-primary">
                           {formatDuration(totalDur)}
                         </span>
 
@@ -526,7 +577,7 @@ export default function DashboardPage() {
                           type="button"
                           onClick={(e) => handleDeleteProject(e, proj.id)}
                           title="Delete project & local media"
-                          className="opacity-0 group-hover:opacity-100 absolute top-2.5 right-2.5 h-7 w-7 rounded-lg bg-black/75 hover:bg-red-500/80 border border-white/10 flex items-center justify-center text-text-secondary hover:text-white transition-all cursor-pointer"
+                          className="opacity-0 group-hover:opacity-100 absolute top-2.5 right-2.5 z-10 h-7 w-7 rounded-lg bg-black/75 backdrop-blur-sm hover:bg-red-500/80 border border-white/10 flex items-center justify-center text-text-secondary hover:text-white transition-all cursor-pointer"
                         >
                           <Trash2 size={13} />
                         </button>

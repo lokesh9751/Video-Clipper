@@ -6,6 +6,7 @@ import {
   Pause,
   Pencil,
   Play,
+  RefreshCw,
   RotateCcw,
   SkipBack,
   SkipForward,
@@ -200,6 +201,7 @@ export function VideoPreview({
   const [matteSize, setMatteSize] = useState({ width: 640, height: 360 });
   const [internalMuted, setInternalMuted] = useState(false);
   const [failedAssets, setFailedAssets] = useState({});
+  const [retryCounts, setRetryCounts] = useState({});
   const [smoothTime, setSmoothTime] = useState(timelineTime);
   const [fontsVersion, setFontsVersion] = useState(0);
 
@@ -340,6 +342,20 @@ export function VideoPreview({
     return Array.from(seen.values());
   }, [clips, project.assets, hasClips, fallbackAsset]);
 
+  // Clear stale error records for assets no longer in the pool
+  useEffect(() => {
+    const validIds = new Set(videoPool.map((a) => a.assetId));
+    setFailedAssets((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((k) => validIds.has(k))) return prev;
+      const next = {};
+      for (const k of keys) {
+        if (validIds.has(k)) next[k] = prev[k];
+      }
+      return next;
+    });
+  }, [videoPool]);
+
   const audioChannels = useMemo(() => {
     const seen = new Map();
     for (const ac of audioClips) {
@@ -396,9 +412,6 @@ export function VideoPreview({
   const onPlayStateChangeRef = useRef(onPlayStateChange);
   onPlayStateChangeRef.current = onPlayStateChange;
 
-  const activeClipIdRef = useRef(null);
-  const activeVideoAssetIdRef = useRef(null);
-
   useEffect(() => {
     if (editingOverlayId && editingOverlayId !== selectedOverlayId) {
       setEditingOverlayId(null);
@@ -413,6 +426,83 @@ export function VideoPreview({
       setShowSyncMenu(false);
     }
   }, [selectedCaptionId, editingCaptionId]);
+
+  const clearAssetError = (assetId) => {
+    setFailedAssets((prev) => {
+      if (!prev[assetId]) return prev;
+      const next = { ...prev };
+      delete next[assetId];
+      return next;
+    });
+  };
+
+  const handleVideoElementError = (asset, mediaErr) => {
+    const assetId = asset.assetId;
+    const url = resolveMediaUrl(asset.url);
+
+    let initial = {
+      kind: 'codec',
+      title: 'Browser preview unavailable for this codec',
+      detail: 'Your browser cannot natively decode this container or video codec.',
+    };
+
+    if (mediaErr?.code === 2) {
+      initial = {
+        kind: 'network',
+        title: 'Media stream interrupted',
+        detail:
+          'Could not read video stream from the local server. Confirm `npm run dev:api` is running.',
+      };
+    }
+
+    setFailedAssets((prev) => ({ ...prev, [assetId]: initial }));
+
+    // Probe the URL to distinguish missing file (404) / offline server vs genuine codec error
+    fetch(url, { method: 'HEAD' })
+      .then((res) => {
+        if (res.status === 404) {
+          setFailedAssets((prev) => ({
+            ...prev,
+            [assetId]: {
+              kind: 'missing',
+              title: 'Media file missing on disk',
+              detail:
+                'The source video file is no longer in local uploads. Re-import the video or remove this clip from the timeline.',
+            },
+          }));
+        } else if (!res.ok) {
+          setFailedAssets((prev) => ({
+            ...prev,
+            [assetId]: {
+              kind: 'network',
+              title: `Media server error (${res.status})`,
+              detail:
+                'The local API server returned an error while serving this video.',
+            },
+          }));
+        }
+      })
+      .catch(() => {
+        setFailedAssets((prev) => ({
+          ...prev,
+          [assetId]: {
+            kind: 'network',
+            title: 'Cannot reach local media server',
+            detail:
+              'Confirm `npm run dev:api` is running on port 4000, then click Retry.',
+          },
+        }));
+      });
+  };
+
+  const handleRetryAsset = (assetId) => {
+    if (!assetId) return;
+    clearAssetError(assetId);
+    setRetryCounts((prev) => ({
+      ...prev,
+      [assetId]: (prev[assetId] || 0) + 1,
+    }));
+  };
 
   const syncAudioChannelsAt = (t, playing) => {
     const channels = audioChannelsRef.current;
@@ -547,8 +637,6 @@ export function VideoPreview({
     const currClips = clipsRef.current;
     const activeHits =
       currClips.length > 0 ? findActiveClipsAt(currClips, timelineTime) : [];
-    const topHit =
-      activeHits.length > 0 ? activeHits[activeHits.length - 1] : null;
 
     const hitByAssetId = new Map();
     if (currClips.length > 0) {
@@ -561,10 +649,6 @@ export function VideoPreview({
         sourceTime: Math.min(timelineTime, totalDurationRef.current),
       });
     }
-
-    activeClipIdRef.current = topHit?.clip?.id || null;
-    activeVideoAssetIdRef.current =
-      topHit?.clip?.assetId || fallbackAssetRef.current?.assetId || null;
 
     for (const [assetId, v] of videoRefs.current.entries()) {
       if (!v) continue;
@@ -606,7 +690,7 @@ export function VideoPreview({
     audioChannels.length,
   ]);
 
-  // Master 60fps Playback Engine — plays stacked V1 + V2 Facecam layers in lockstep
+  // Master Monotonic 60fps Playback Engine — zero backwards playhead jumps across V1/V2/Facecam cuts
   useEffect(() => {
     if (!isPlaying) return undefined;
 
@@ -636,36 +720,37 @@ export function VideoPreview({
       }
     };
 
-    const syncStackedVideosAt = (
-      activeHits,
-      clockAssetId,
-      allowContiguousNoSeek
-    ) => {
-      const keepIds = new Set(activeHits.map((h) => h.clip.assetId));
-      pauseVideosOutside(keepIds);
+    let prevActiveClipIds = new Set();
+
+    const syncStackedVideosAt = (activeHits, forceTightSync) => {
+      const keepAssetIds = new Set(activeHits.map((h) => h.clip.assetId));
+      pauseVideosOutside(keepAssetIds);
+
+      const primaryHit =
+        activeHits.find((h) => h.clip.role !== 'facecam') ||
+        activeHits[activeHits.length - 1] ||
+        null;
 
       for (let i = 0; i < activeHits.length; i++) {
         const { clip, sourceTime } = activeHits[i];
         const v = videoRefs.current.get(clip.assetId);
         if (!v || failedAssetsRef.current[clip.assetId]) continue;
 
-        const isClock = clip.assetId === clockAssetId;
+        const isPrimaryAudioHolder =
+          Boolean(primaryHit) && clip.id === primaryHit.clip.id;
         v.volume =
           clip.volume != null
             ? Math.max(0, Math.min(1, Number(clip.volume)))
             : 1;
         v.muted =
           hasIndependentAudioRef.current ||
-          !isClock ||
+          !isPrimaryAudioHolder ||
           isMutedRef.current ||
           Boolean(clip.muted);
 
+        const isNewlyEntered = !prevActiveClipIds.has(clip.id);
         const drift = Math.abs(v.currentTime - sourceTime);
-        const maxDrift = isClock
-          ? allowContiguousNoSeek
-            ? 0.16
-            : 0.05
-          : 0.22;
+        const maxDrift = forceTightSync || isNewlyEntered ? 0.08 : 0.24;
 
         if (!v.seeking && drift > maxDrift) {
           try {
@@ -675,43 +760,21 @@ export function VideoPreview({
           }
         }
 
-        if (v.paused && (v.readyState >= 2 || !allowContiguousNoSeek)) {
+        if (v.paused && !v.seeking && (v.readyState >= 2 || forceTightSync)) {
           v.play().catch(() => {});
         }
       }
-    };
 
-    const activateVideoStack = (activeHits, allowContiguousNoSeek) => {
-      if (!activeHits || activeHits.length === 0) {
-        pauseVideosOutside(new Set());
-        activeClipIdRef.current = null;
-        activeVideoAssetIdRef.current = null;
-        return null;
-      }
-
-      const topHit = activeHits[activeHits.length - 1];
-      const sameClockAsset =
-        activeVideoAssetIdRef.current === topHit.clip.assetId;
-      activeClipIdRef.current = topHit.clip.id;
-      activeVideoAssetIdRef.current = topHit.clip.assetId;
-
-      syncStackedVideosAt(
-        activeHits,
-        topHit.clip.assetId,
-        allowContiguousNoSeek && sameClockAsset
-      );
-
-      return videoRefs.current.get(topHit.clip.assetId) || null;
+      prevActiveClipIds = new Set(activeHits.map((h) => h.clip.id));
     };
 
     const initClips = clipsRef.current;
     if (initClips.length > 0) {
       const initHits = findActiveClipsAt(initClips, startT);
-      activateVideoStack(initHits, false);
+      syncStackedVideosAt(initHits, true);
     } else if (fallbackAssetRef.current) {
       const fb = fallbackAssetRef.current;
       const v = videoRefs.current.get(fb.assetId);
-      activeVideoAssetIdRef.current = fb.assetId;
       if (v && !failedAssetsRef.current[fb.assetId]) {
         v.volume = 1;
         v.muted = isMutedRef.current;
@@ -747,7 +810,9 @@ export function VideoPreview({
         if (v && !failedAssetsRef.current[fb.assetId]) {
           v.muted = isMutedRef.current;
           if (!v.paused && !v.seeking) {
-            liveTimeRef.current = v.currentTime;
+            liveTimeRef.current = Math.max(liveTimeRef.current, v.currentTime);
+          } else {
+            liveTimeRef.current = Math.min(currTotal, liveTimeRef.current + dt);
           }
           if (
             v.ended ||
@@ -760,115 +825,23 @@ export function VideoPreview({
             onPlayStateChangeRef.current(false);
             return;
           }
+        } else {
+          liveTimeRef.current = Math.min(currTotal, liveTimeRef.current + dt);
         }
       } else {
-        const t = liveTimeRef.current;
-        const activeHits = findActiveClipsAt(currClips, t);
-        const hit =
-          activeHits.length > 0 ? activeHits[activeHits.length - 1] : null;
-
-        if (hit) {
-          const { clip } = hit;
-          const clipStart = Number(clip.timelineStart) || 0;
-          const clipEnd = clipStart + getClipDuration(clip);
-          const v = videoRefs.current.get(clip.assetId);
-
-          if (activeClipIdRef.current !== clip.id) {
-            activateVideoStack(activeHits, true);
-          } else {
-            const keepIds = new Set(activeHits.map((h) => h.clip.assetId));
-            pauseVideosOutside(keepIds);
-            for (let i = 0; i < activeHits.length; i++) {
-              const h = activeHits[i];
-              const lv = videoRefs.current.get(h.clip.assetId);
-              if (!lv || failedAssetsRef.current[h.clip.assetId]) continue;
-              if (h.clip.id === clip.id) {
-                lv.volume =
-                  h.clip.volume != null
-                    ? Math.max(0, Math.min(1, Number(h.clip.volume)))
-                    : 1;
-                lv.muted = hasIndependentAudioRef.current
-                  ? true
-                  : isMutedRef.current || Boolean(h.clip.muted);
-              } else {
-                lv.muted = true;
-                const drift = Math.abs(lv.currentTime - h.sourceTime);
-                if (!lv.seeking && drift > 0.22) {
-                  try {
-                    lv.currentTime = h.sourceTime;
-                  } catch {
-                    // ignore
-                  }
-                }
-                if (lv.paused && !lv.seeking && lv.readyState >= 2) {
-                  lv.play().catch(() => {});
-                }
-              }
-            }
-          }
-
-          if (v && !failedAssetsRef.current[clip.assetId]) {
-            if (!v.paused && !v.seeking) {
-              const srcStart = Number(clip.sourceStart) || 0;
-              const srcEnd = Number(clip.sourceEnd) || 0;
-
-              if (v.currentTime >= srcStart - 0.25) {
-                const mappedT = clipStart + Math.max(0, v.currentTime - srcStart);
-
-                if (
-                  v.currentTime >= srcEnd - 0.018 ||
-                  mappedT >= clipEnd - 0.018
-                ) {
-                  if (clipEnd >= currTotal - 0.02) {
-                    pauseAllMedia();
-                    liveTimeRef.current = currTotal;
-                    setSmoothTime(currTotal);
-                    onTimeChangeRef.current(currTotal);
-                    onPlayStateChangeRef.current(false);
-                    return;
-                  }
-
-                  const probeT = clipEnd + 0.004;
-                  liveTimeRef.current = probeT;
-                  const nextHits = findActiveClipsAt(currClips, probeT);
-                  activateVideoStack(nextHits, true);
-                } else {
-                  liveTimeRef.current = Math.min(currTotal, mappedT);
-                  const nextHitsNow = findActiveClipsAt(
-                    currClips,
-                    liveTimeRef.current
-                  );
-                  const topNow =
-                    nextHitsNow.length > 0
-                      ? nextHitsNow[nextHitsNow.length - 1]
-                      : null;
-                  if (topNow && topNow.clip.id !== clip.id) {
-                    activateVideoStack(nextHitsNow, true);
-                  }
-                }
-              }
-            } else if (v.paused && !v.seeking && v.readyState >= 2) {
-              v.play().catch(() => {});
-            }
-          } else {
-            liveTimeRef.current = Math.min(currTotal, t + dt);
-          }
-        } else {
-          pauseVideosOutside(new Set());
-          activeClipIdRef.current = null;
-          activeVideoAssetIdRef.current = null;
-
-          const nextT = t + dt;
-          if (currTotal > 0 && nextT >= currTotal) {
-            pauseAllMedia();
-            liveTimeRef.current = currTotal;
-            setSmoothTime(currTotal);
-            onTimeChangeRef.current(currTotal);
-            onPlayStateChangeRef.current(false);
-            return;
-          }
-          liveTimeRef.current = nextT;
+        const nextT = liveTimeRef.current + dt;
+        if (currTotal > 0 && nextT >= currTotal) {
+          pauseAllMedia();
+          liveTimeRef.current = currTotal;
+          setSmoothTime(currTotal);
+          onTimeChangeRef.current(currTotal);
+          onPlayStateChangeRef.current(false);
+          return;
         }
+        liveTimeRef.current = nextT;
+
+        const activeHits = findActiveClipsAt(currClips, nextT);
+        syncStackedVideosAt(activeHits, false);
 
         const activeAssetSet = new Set(activeHits.map((h) => h.clip.assetId));
         for (const asset of videoPoolRef.current) {
@@ -878,7 +851,7 @@ export function VideoPreview({
           const upcoming = findNextUpcomingVideo(
             currClips,
             asset.assetId,
-            liveTimeRef.current
+            nextT
           );
           if (upcoming) {
             const upSrc = Number(upcoming.sourceStart) || 0;
@@ -899,7 +872,7 @@ export function VideoPreview({
 
       setSmoothTime(liveTimeRef.current);
 
-      if (now - lastParentSync >= 33) {
+      if (now - lastParentSync >= 16) {
         lastParentSync = now;
         onTimeChangeRef.current(liveTimeRef.current);
       }
@@ -921,10 +894,6 @@ export function VideoPreview({
   const activeStack = hasClips ? findActiveClipsAt(clips, liveTime) : [];
   const activeHit =
     activeStack.length > 0 ? activeStack[activeStack.length - 1] : null;
-  const primaryDisplayHit =
-    activeStack.find((h) => h.clip.role !== 'facecam') || activeHit;
-  const activeFacecamHit =
-    activeStack.find((h) => h.clip.role === 'facecam') || null;
 
   const activeAsset = hasClips
     ? activeHit
@@ -1103,7 +1072,6 @@ export function VideoPreview({
   }, [frameLayout.overlays]);
 
   const captionBox = frameLayout.caption?.box || null;
-  const activeClipMuted = Boolean(primaryDisplayHit?.clip?.muted);
 
   const startStageDrag = (e, { id, initialX, initialY, onCommit }) => {
     const stageEl = stageRef.current;
@@ -1427,26 +1395,6 @@ export function VideoPreview({
         }}
         className="flex-1 min-h-0 flex items-center justify-center bg-[#070709] overflow-hidden relative"
       >
-        {hasClips && primaryDisplayHit && (
-          <div className="absolute top-2.5 left-3 z-20 px-2.5 py-0.5 rounded-md bg-black/75 border border-white/10 text-[11px] font-medium text-text-secondary pointer-events-none flex items-center gap-1.5">
-            <span className="text-text-primary">
-              V{primaryDisplayHit.track + 1}
-            </span>
-            <span className="text-text-muted">&middot;</span>
-            <span className="truncate max-w-[180px]">
-              {primaryDisplayHit.clip.title}
-            </span>
-            {activeFacecamHit && (
-              <span className="px-1.5 py-0.2 rounded bg-amber-400/20 border border-amber-400/35 text-[10px] font-semibold text-amber-200">
-                + Facecam
-              </span>
-            )}
-            {!hasIndependentAudio && activeClipMuted && (
-              <span className="text-status-error">Muted</span>
-            )}
-          </div>
-        )}
-
         {draggingInfo && (
           <div className="absolute top-2.5 right-3 z-20 px-2 py-0.5 rounded-md bg-white text-[#09090b] text-[11px] font-semibold tabular-nums pointer-events-none">
             X {Math.round(draggingInfo.x)}% &middot; Y {Math.round(draggingInfo.y)}%
@@ -1494,7 +1442,6 @@ export function VideoPreview({
                 const clipObj = layerHit?.clip || null;
                 const lr = clipObj?.layerRect || null;
 
-                // Resolve manual crop for this layer (works both standalone AND combined with layerRect!)
                 const effectiveCrop =
                   clipObj?.crop ||
                   (clipObj?.role !== 'facecam'
@@ -1508,7 +1455,6 @@ export function VideoPreview({
                       ? legacyCrop?.gameplay
                       : null;
 
-                // Compute exact pixel container dimensions for this layer
                 const layerW = lr
                   ? Math.max(2, Math.round(Number(lr.w ?? 1) * stageWidth))
                   : stageWidth;
@@ -1561,6 +1507,8 @@ export function VideoPreview({
                       zIndex: 10 + (layerHit?.track || 0),
                     };
 
+                const retryCount = retryCounts[asset.assetId] || 0;
+
                 return (
                   <div
                     key={asset.assetId}
@@ -1572,6 +1520,7 @@ export function VideoPreview({
                     }`}
                   >
                     <video
+                      key={`${asset.assetId}_${retryCount}`}
                       ref={(node) => {
                         if (node) videoRefs.current.set(asset.assetId, node);
                         else videoRefs.current.delete(asset.assetId);
@@ -1588,6 +1537,7 @@ export function VideoPreview({
                         togglePlay();
                       }}
                       onLoadedMetadata={(e) => {
+                        clearAssetError(asset.assetId);
                         const v = e.currentTarget;
                         if (!isPlaying) {
                           const hitsNow = hasClips
@@ -1614,12 +1564,9 @@ export function VideoPreview({
                           }
                         }
                       }}
-                      onError={() =>
-                        setFailedAssets((prev) => ({
-                          ...prev,
-                          [asset.assetId]:
-                            'Your browser cannot natively decode this container or video codec.',
-                        }))
+                      onLoadedData={() => clearAssetError(asset.assetId)}
+                      onError={(e) =>
+                        handleVideoElementError(asset, e.currentTarget.error)
                       }
                       className={`absolute ${
                         innerCropStyle ? '' : 'inset-0 w-full h-full object-cover'
@@ -1720,19 +1667,37 @@ export function VideoPreview({
                 )}
               </div>
             ) : activePlaybackError ? (
-              <div className="relative z-10 w-full h-full p-6 flex flex-col items-center justify-center text-center gap-2 bg-black">
+              <div className="relative z-20 w-full h-full p-6 flex flex-col items-center justify-center text-center gap-2.5 bg-black">
                 <AlertTriangle
                   size={20}
                   strokeWidth={1.75}
-                  className="text-status-warning"
+                  className={
+                    activePlaybackError.kind === 'missing'
+                      ? 'text-red-400'
+                      : 'text-status-warning'
+                  }
                 />
                 <p className="text-[12px] font-medium text-text-primary">
-                  Browser preview unavailable for this codec
+                  {activePlaybackError.title}
                 </p>
-                <p className="text-[11px] text-text-secondary max-w-md">
-                  {activePlaybackError} ({activeAsset.videoCodec?.toUpperCase()},{' '}
-                  {activeAsset.width}&times;{activeAsset.height})
+                <p className="text-[11px] text-text-secondary max-w-md leading-relaxed">
+                  {activePlaybackError.detail}
+                  {activePlaybackError.kind === 'codec' &&
+                  activeAsset.videoCodec
+                    ? ` (${activeAsset.videoCodec.toUpperCase()}, ${activeAsset.width}×${activeAsset.height})`
+                    : ''}
                 </p>
+                <Button
+                  variant="secondary"
+                  size="compact"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleRetryAsset(activeAssetId);
+                  }}
+                >
+                  <RefreshCw size={12} />
+                  Retry
+                </Button>
               </div>
             ) : null}
 
